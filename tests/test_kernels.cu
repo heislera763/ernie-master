@@ -151,6 +151,35 @@ int main() {
         std::printf("[PASS] Packed HMMA.884 lm_head+multimax M=8 [25152x4096]: max_err=%.5f | %.2f us | %.1f GB/s\n",
                     max_err, ms * 1e3, gbps);
         if (max_err > 0.02f) std::abort();
+
+        // Also verify & benchmark Batched lm_head_packed_fp16 at M=16, 32, 64!
+        for (int Mb : {16, 32, 64}) {
+            std::vector<__half> hXb(Mb * K);
+            for (auto& v : hXb) v = __float2half_rn(dist(rng) * 0.25f);
+            __half *dXb, *dOutb;
+            CHECK_CUDA(cudaMalloc(&dXb, size_t(Mb) * K * 2));
+            CHECK_CUDA(cudaMalloc(&dOutb, size_t(Mb) * N * 2));
+            CHECK_CUDA(cudaMemcpy(dXb, hXb.data(), size_t(Mb) * K * 2, cudaMemcpyHostToDevice));
+            lm_head_packed_fp16(dXb, dWp, nullptr, nullptr, dOutb, nullptr, Mb, N, K, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            std::vector<__half> hOutb(size_t(Mb) * N);
+            CHECK_CUDA(cudaMemcpy(hOutb.data(), dOutb, size_t(Mb) * N * 2, cudaMemcpyDeviceToHost));
+            float berr = 0.0f;
+            for (int m : {0, Mb / 2, Mb - 1}) {
+                for (int n = 0; n < 16; ++n) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += double(__half2float(hXb[m * K + k])) * __half2float(hW[size_t(n) * K + k]);
+                    berr = std::max(berr, std::fabs(__half2float(hOutb[size_t(m) * N + n]) - float(ref)));
+                }
+            }
+            float bms = bench_ms(stream, 5, 50, [&] {
+                lm_head_packed_fp16(dXb, dWp, dR, dT, dOutb, nullptr, Mb, N, K, stream);
+            });
+            std::printf("[PASS] Batched Packed lm_head+multimax M=%2d: max_err=%.5f | %.1f us (%.2f us/row)\n",
+                        Mb, berr, bms * 1e3, bms * 1e3 / Mb);
+            if (berr > 0.02f) std::abort();
+            cudaFree(dXb); cudaFree(dOutb);
+        }
         cudaFree(dX); cudaFree(dWp); cudaFree(dOut); cudaFree(dR); cudaFree(dT);
     }
 
@@ -292,6 +321,35 @@ int main() {
         std::printf("[PASS] NVFP4 MoE Decode M=8 (TP8, ~55 unique experts): max_err=%.5f | %.2f us/layer!\n",
                     max_dec_err, ms_dec * 1e3);
         if (max_dec_err > 0.05f) std::abort();
+
+        // Verify & Benchmark Batched Decode NVFP4 MoE (M = 16, 32, 64 — K-Quadpair TILE_M=8!)
+        for (int Mb : {16, 32, 64}) {
+            std::vector<int32_t> hIdsB(Mb * kTopK);
+            std::vector<float> hWB(Mb * kTopK, 0.3f);
+            for (int k = 0; k < kTopK; ++k) {
+                hIdsB[k] = k % test_E;
+                hWB[k] = 0.25f + 0.05f * k;
+                hIds[k] = hIdsB[k];
+                hW[k] = hWB[k];
+            }
+            for (int i = kTopK; i < Mb * kTopK; ++i) hIdsB[i] = exp_d(rng);
+            CHECK_CUDA(cudaMemcpy(sc.topk_ids, hIdsB.data(), hIdsB.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(sc.topk_weights, hWB.data(), hWB.size() * 4, cudaMemcpyHostToDevice));
+            moe_nvfp4_forward(dLat, sc.topk_weights, sc.topk_ids, mw, sc, dOut, Mb, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaMemcpy(hOut.data(), dOut, kMoeLatentSize * 2, cudaMemcpyDeviceToHost));
+            float berr = 0.0f;
+            for (int d = 0; d < 16; ++d) {
+                double ref = cpu_moe_ref(0, d);
+                berr = std::max(berr, std::fabs(__half2float(hOut[d]) - float(ref)));
+            }
+            float bms = bench_ms(stream, 10, 50, [&] {
+                moe_nvfp4_forward(dLat, sc.topk_weights, sc.topk_ids, mw, sc, dOut, Mb, stream);
+            });
+            std::printf("[PASS] NVFP4 MoE Batched M=%2d (TP8, K-Quadpair TILE_M=8): max_err=%.5f | %.1f us/layer (x42 = %.2f ms)!\n",
+                        Mb, berr, bms * 1e3, bms * 42.0);
+            if (berr > 0.05f) std::abort();
+        }
 
         // Verify & Benchmark Prefill T=1024!
         const int T_pf = 1024;
@@ -787,6 +845,176 @@ int main() {
         std::printf("[PASS] MultiRouter=%.6f | HCA c128=%.5f | DSpark DraftAttn=%.5f!\n",
                     max_r_err, max_c128_err, max_draft_err);
         if (max_r_err > 1e-4f || max_c128_err > 0.01f || max_draft_err > 0.01f) std::abort();
+        arena.destroy();
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 7: Batched mHC & Skinny GEMM Scaling Probe + Paged HCA Correctness
+    // ------------------------------------------------------------------------
+    {
+        GpuArena arena;
+        arena.init(192ULL * 1024 * 1024);
+
+        // 7a. mHC post+pre_norm correctness (T=16 64-CTA & T=32 cuBLAS vs T=8 reference) + timing at T=8, 16, 32, 64!
+        HcWeights hc{};
+        hc.fn      = arena.alloc<float>(24 * 16384);
+        hc.fn_fp16 = arena.alloc<__half>(24 * 16384);
+        hc.base    = arena.alloc<float>(24);
+        hc.scale   = arena.alloc<float>(3);
+        __half* dX       = arena.alloc<__half>(64 * 4096);
+        __half* dResIn   = arena.alloc<__half>(64 * 16384);
+        __half* dResOut1 = arena.alloc<__half>(64 * 16384);
+        __half* dResOut2 = arena.alloc<__half>(64 * 16384);
+        __half* dNormW   = arena.alloc<__half>(4096);
+        __half* dNormO1  = arena.alloc<__half>(64 * 4096);
+        __half* dNormO2  = arena.alloc<__half>(64 * 4096);
+        float*  dPost1   = arena.alloc<float>(64 * 4);
+        float*  dComb1   = arena.alloc<float>(64 * 16);
+        float*  dPost2   = arena.alloc<float>(64 * 4);
+        float*  dComb2   = arena.alloc<float>(64 * 16);
+        float*  dPart64  = arena.alloc<float>(64 * 64 * 25);
+        float*  dMix     = arena.alloc<float>(64 * 24);
+        float*  dSq      = arena.alloc<float>(64);
+
+        std::vector<__half> hX(64 * 4096), hRes(64 * 16384), hFn16(24 * 16384), hNW(4096);
+        std::vector<float> hPost(64 * 4), hComb(64 * 16), hBase(24), hScale = {0.1f, 0.1f, 0.1f};
+        for (auto& v : hX)    v = __float2half_rn(dist(rng) * 0.3f);
+        for (auto& v : hRes)  v = __float2half_rn(dist(rng) * 0.3f);
+        for (auto& v : hFn16) v = __float2half_rn(dist(rng) * 0.05f);
+        for (auto& v : hNW)   v = __float2half_rn(0.8f + 0.3f * dist(rng));
+        for (auto& v : hPost) v = 0.5f + 0.2f * dist(rng);
+        for (auto& v : hComb) v = 0.25f + 0.05f * dist(rng);
+        for (auto& v : hBase) v = dist(rng) * 0.1f;
+        CHECK_CUDA(cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dResIn, hRes.data(), hRes.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(hc.fn_fp16, hFn16.data(), hFn16.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dNormW, hNW.data(), hNW.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(hc.base, hBase.data(), 24 * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(hc.scale, hScale.data(), 3 * 4, cudaMemcpyHostToDevice));
+
+        // Compare T=16 (64-CTA batched) vs two T=8 reference runs, and T=32 (cuBLAS) vs four T=8 runs!
+        for (int T_chk : {16, 32}) {
+            CHECK_CUDA(cudaMemcpy(dPost1, hPost.data(), T_chk * 4 * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dComb1, hComb.data(), T_chk * 16 * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dPost2, hPost.data(), T_chk * 4 * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dComb2, hComb.data(), T_chk * 16 * 4, cudaMemcpyHostToDevice));
+            mhc_post_and_pre_norm(dX, dResIn, dResOut1, dPost1, dComb1, hc, dNormW,
+                                  dNormO1, dPart64, nullptr, 0, T_chk, true, stream, dMix, dSq, cublas);
+            for (int off = 0; off < T_chk; off += 8) {
+                mhc_post_and_pre_norm(dX + off * 4096, dResIn + off * 16384, dResOut2 + off * 16384,
+                                      dPost2 + off * 4, dComb2 + off * 16, hc, dNormW,
+                                      dNormO2 + off * 4096, dPart64, nullptr, 0, 8, true, stream, dMix, dSq, cublas);
+            }
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            std::vector<__half> o1(T_chk * 4096), o2(T_chk * 4096);
+            CHECK_CUDA(cudaMemcpy(o1.data(), dNormO1, o1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(o2.data(), dNormO2, o2.size() * 2, cudaMemcpyDeviceToHost));
+            float merr = 0.0f;
+            for (size_t i = 0; i < o1.size(); ++i) merr = std::max(merr, std::fabs(__half2float(o1[i]) - __half2float(o2[i])));
+            std::printf("[PASS] mhc_post_and_pre_norm T=%2d parity vs T=8 ref: max_err=%.6f\n", T_chk, merr);
+            if (merr > 0.01f) std::abort();
+        }
+
+        for (int T : {8, 16, 32, 64}) {
+            float us = bench_ms(stream, 10, 80, [&] {
+                mhc_post_and_pre_norm(dX, dResIn, dResOut1, dPost1, dComb1, hc, dNormW,
+                                      dNormO1, dPart64, nullptr, 0, T, true, stream, dMix, dSq, cublas);
+            }) * 1e3f;
+            std::printf("[PROBE] mhc_post_and_pre_norm T=%2d: %6.2f us (x86 = %5.2f ms)\n", T, us, us * 86e-3f);
+        }
+
+        // 7b. Skinny FP16 linear shapes used in ERNIE 5.5 decode (sum weighted by layer count!)
+        __half* dW = arena.alloc<__half>(5120ULL * 4096);
+        __half* dA = arena.alloc<__half>(64ULL * 4096);
+        __half* dY = arena.alloc<__half>(64ULL * 5120);
+        struct Shape { const char* name; int N; int K; int mult; };
+        Shape shapes[] = {
+            {"fc1_local  (512x4096)",   512, 4096, 42},
+            {"sh_gu     (1024x4096)",  1024, 4096, 42},
+            {"gate_w    (1024x4096)",  1024, 4096, 42},
+            {"wo_a      (1024x4096)",  1024, 4096, 37},
+            {"comp_wkv  (1024x4096)",  1024, 4096, 37},
+            {"wqkv_a    (1536x4096)",  1536, 4096, 37},
+            {"wq_b      (4096x1024)",  4096, 1024, 37},
+            {"wo_b      (4096x1024)",  4096, 1024, 37},
+            {"sh_w2+fc2 (4096x 512)",  4096,  512, 84},
+        };
+        for (int M : {8, 16, 32, 64}) {
+            float tot_ms = 0.0f;
+            for (const auto& s : shapes) {
+                float us = bench_ms(stream, 5, 40, [&] {
+                    linear_fp16_out_fp16(dA, dW, dY, M, s.N, s.K, cublas, stream, false);
+                }) * 1e3f;
+                tot_ms += us * s.mult * 1e-3f;
+            }
+            std::printf("[PROBE] All ~395 skinny FP16 GEMMs M=%2d: total = %5.2f ms/step!\n", M, tot_ms);
+        }
+
+        // 7c. Paged HCA Attention vs Flat HCA Reference (shuffled physical pages across 2 slots!)
+        const int S_len = 540; // 4 compressed blocks + 28 tail tokens
+        HcaLayerKvCache flat_kv{};
+        flat_kv.swa_ring = arena.alloc<__half>(kHcaSwaRingSlots * 512);
+        flat_kv.comp_kv  = arena.alloc<__half>(16 * 512);
+        HcaPagedKv paged_kv{};
+        paged_kv.swa_ring   = arena.alloc<__half>(4ULL * kSlotHcaSwaRingSlots * 512);
+        paged_kv.comp_kv    = arena.alloc<__half>(16 * 512);
+        int32_t* dPt = arena.alloc<int32_t>(4 * 8);
+        paged_kv.page_table = dPt;
+        paged_kv.pt_stride  = 8;
+
+        std::vector<__half> hSwa(kSlotHcaSwaRingSlots * 512), hComp(4 * 512), hQ(2 * 8 * 512);
+        for (auto& v : hSwa)  v = __float2half_rn(dist(rng) * 0.4f);
+        for (auto& v : hComp) v = __float2half_rn(dist(rng) * 0.4f);
+        for (auto& v : hQ)    v = __float2half_rn(dist(rng) * 0.4f);
+        float hSink[8] = {0.2f, -0.1f, 0.3f, 0.0f, -0.2f, 0.4f, 0.1f, -0.3f};
+
+        // Put flat KV cleanly (replicated mod 256 across 2048-slot flat ring), and put slot 2's 4 compressed blocks into SHUFFLED physical pages {9, 3, 12, 5}!
+        std::vector<__half> hFlatSwa(kHcaSwaRingSlots * 512);
+        for (int p = 0; p < kHcaSwaRingSlots; ++p) {
+            std::memcpy(hFlatSwa.data() + static_cast<size_t>(p) * 512,
+                        hSwa.data() + static_cast<size_t>(p & (kSlotHcaSwaRingSlots - 1)) * 512,
+                        512 * sizeof(__half));
+        }
+        CHECK_CUDA(cudaMemcpy(flat_kv.swa_ring, hFlatSwa.data(), kHcaSwaRingSlots * 512 * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(flat_kv.comp_kv, hComp.data(), 4 * 512 * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(paged_kv.swa_ring + 2ULL * kSlotHcaSwaRingSlots * 512,
+                              hSwa.data(), kSlotHcaSwaRingSlots * 512 * 2, cudaMemcpyHostToDevice));
+        int32_t phys[4] = {9, 3, 12, 5};
+        std::vector<int32_t> hPt(4 * 8, 0);
+        for (int b = 0; b < 4; ++b) {
+            hPt[2 * 8 + b] = phys[b];
+            CHECK_CUDA(cudaMemcpy(paged_kv.comp_kv + static_cast<size_t>(phys[b]) * 512,
+                                  hComp.data() + b * 512, 512 * 2, cudaMemcpyHostToDevice));
+        }
+        CHECK_CUDA(cudaMemcpy(dPt, hPt.data(), hPt.size() * 4, cudaMemcpyHostToDevice));
+
+        __half* dQ = arena.alloc<__half>(2 * 8 * 512);
+        __half* dO_flat = arena.alloc<__half>(2 * 8 * 512);
+        __half* dO_paged = arena.alloc<__half>(2 * 8 * 512);
+        float* dSink = arena.alloc<float>(8);
+        int32_t* dPos = arena.alloc<int32_t>(2);
+        int32_t* dSlt = arena.alloc<int32_t>(2);
+        int32_t hPos[2] = {S_len - 1, S_len - 1};
+        int32_t hSlt[2] = {2, -1}; // row 0 valid slot 2, row 1 padded dummy slot -1!
+        CHECK_CUDA(cudaMemcpy(dQ, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dSink, hSink, 32, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dPos, hPos, 8, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dSlt, hSlt, 8, cudaMemcpyHostToDevice));
+
+        HcaScratch hsc = alloc_hca_scratch(arena);
+        hca_attention_forward(dQ, flat_kv, dSink, dPos, 1, -1, dO_flat, hsc, cublas, stream);
+        hca_attention_forward_paged(dQ, paged_kv, dSink, dSlt, dPos, 2, nullptr, 0, dO_paged, hsc, cublas, stream);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        std::vector<__half> hOf(8 * 512), hOp(2 * 8 * 512);
+        CHECK_CUDA(cudaMemcpy(hOf.data(), dO_flat, 8 * 512 * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hOp.data(), dO_paged, 2 * 8 * 512 * 2, cudaMemcpyDeviceToHost));
+        float max_pg_err = 0.0f;
+        for (int i = 0; i < 8 * 512; ++i) {
+            max_pg_err = std::max(max_pg_err, std::fabs(__half2float(hOf[i]) - __half2float(hOp[i])));
+        }
+        std::printf("[PASS] Paged HCA vs Flat Reference (shuffled pages {9,3,12,5} + dummy slot=-1): max_err=%.6f!\n",
+                    max_pg_err);
+        if (max_pg_err > 1e-3f) std::abort();
         arena.destroy();
     }
 

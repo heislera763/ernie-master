@@ -670,7 +670,12 @@ std::vector<EncodeSegment> ErnieTokenizer::render_chat_segments(
                 out.push_back(ctrl("\">"));
                 nlohmann::json args = fn.contains("arguments") ? fn["arguments"] : nlohmann::json::object();
                 if (args.is_string()) {
-                    args = nlohmann::json::parse(args.get<std::string>());
+                    std::string astr = args.get<std::string>();
+                    if (is_whitespace_only(astr)) {
+                        args = nlohmann::json::object();
+                    } else {
+                        args = nlohmann::json::parse(astr);
+                    }
                 }
                 if (args.is_object()) {
                     for (auto it = args.begin(); it != args.end(); ++it) {
@@ -722,8 +727,14 @@ std::vector<EncodeSegment> ErnieTokenizer::render_chat_segments(
         return out;
     };
 
-    // Build full conversation
+    // Build full conversation (normalize OpenAI "developer" role -> "system"!)
     nlohmann::json work_msgs = messages;
+    for (auto& wm : work_msgs) {
+        if (wm.is_object() && wm.contains("role") && wm["role"].is_string() &&
+            wm["role"].get<std::string>() == "developer") {
+            wm["role"] = "system";
+        }
+    }
     std::string continue_marker;
     if (opts.continue_final_message) {
         continue_marker = "__ERNIE_CONTINUE_MARKER_7F3A9C__";

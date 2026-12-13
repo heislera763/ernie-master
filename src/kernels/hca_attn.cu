@@ -602,7 +602,8 @@ __global__ void hca_decode_splitk_reduce_kernel(
 // ============================================================================
 __global__ void dspark_draft_attn_hmma_kernel(
     const __half* __restrict__ Q,         // [block_size, 8, 512]
-    const __half* __restrict__ swa_ring,  // [256, 512]
+    const __half* __restrict__ swa_ring,  // [256, 512] OR [kDsparkMaxSlots, 256, 512]
+    const int32_t* __restrict__ d_slot_id,// nullptr => slot 0, else slot index
     const __half* __restrict__ block_kv,  // [block_size, 512]
     const float* __restrict__ attn_sink,  // [8]
     const int32_t* __restrict__ d_ctx_len,// [1]
@@ -611,6 +612,8 @@ __global__ void dspark_draft_attn_hmma_kernel(
     const int t = blockIdx.x; // 0..block_size-1
     if (t >= block_size) return;
 
+    const int slot = (d_slot_id != nullptr) ? d_slot_id[0] : 0;
+    const __half* slot_swa = swa_ring + static_cast<size_t>(slot) * kDraftSwaRingSlots * 512;
     const int ctx_len = *d_ctx_len;
     const int n_ctx = (ctx_len < kSwaWindow) ? ctx_len : kSwaWindow;
     const int ctx_start_pos = ctx_len - n_ctx;
@@ -661,7 +664,7 @@ __global__ void dspark_draft_attn_hmma_kernel(
             if (j < valid_k) {
                 int gk = k_base + j;
                 const __half* src_k = (gk < n_ctx)
-                    ? (swa_ring + static_cast<size_t>((ctx_start_pos + gk) & (kDraftSwaRingSlots - 1)) * 512)
+                    ? (slot_swa + static_cast<size_t>((ctx_start_pos + gk) & (kDraftSwaRingSlots - 1)) * 512)
                     : (block_kv + static_cast<size_t>(gk - n_ctx) * 512);
                 v = __ldg(reinterpret_cast<const uint4*>(src_k + c8));
             }
@@ -1092,7 +1095,794 @@ void dspark_draft_attention_forward(const __half* q,
                                     __half* o,
                                     cudaStream_t stream) {
     dspark_draft_attn_hmma_kernel<<<block_size, 128, 0, stream>>>(
-        q, kv.swa_ring, block_kv, attn_sink, d_ctx_len, block_size, o);
+        q, kv.swa_ring, nullptr, block_kv, attn_sink, d_ctx_len, block_size, o);
+}
+
+void dspark_draft_attention_forward_paged(const __half* q,
+                                          const __half* swa_ring_all,
+                                          const int32_t* d_slot_id,
+                                          const __half* block_kv,
+                                          const float* attn_sink,
+                                          const int32_t* d_ctx_len,
+                                          int block_size,
+                                          __half* o,
+                                          cudaStream_t stream) {
+    dspark_draft_attn_hmma_kernel<<<block_size, 128, 0, stream>>>(
+        q, swa_ring_all, d_slot_id, block_kv, attn_sink, d_ctx_len, block_size, o);
+}
+
+// ============================================================================
+// 8. Multi-Slot 128-Token Paged HCA Kernels + Prefix SWA Snapshot Copy
+// ============================================================================
+namespace {
+
+__global__ void fused_kv_norm_rope_store_hca_paged_kernel(
+    const __half* __restrict__ kv_in,
+    const __half* __restrict__ kv_norm_w,
+    const float* __restrict__ rope_hca_cs,
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_positions,
+    __half* __restrict__ swa_ring_all, // [max_slots, ring_slots, 512]
+    int T, int kv_in_stride, int ring_slots,
+    const int32_t* __restrict__ d_accepted_ptr) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    if (d_accepted_ptr != nullptr && t > d_accepted_ptr[0]) return;
+    const int slot = d_slot_ids[t];
+    if (slot < 0) return;
+
+    const int tid = threadIdx.x; // 0..255
+    const __half* src = kv_in + static_cast<size_t>(t) * kv_in_stride;
+    int d0 = tid * 2;
+    int d1 = d0 + 1;
+    float x0 = __half2float(src[d0]);
+    float x1 = __half2float(src[d1]);
+    float sq = x0 * x0 + x1 * x1;
+
+    unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+    __shared__ float s_sum[8];
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_sum[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_sum[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+        if (lane == 0) s_sum[0] = rsqrtf(v / static_cast<float>(kHcaHeadDim) + kRmsNormEps);
+    }
+    __syncthreads();
+    const float rstd = s_sum[0];
+
+    __half h0 = __float2half_rn(x0 * rstd * __half2float(kv_norm_w[d0]));
+    __half h1 = __float2half_rn(x1 * rstd * __half2float(kv_norm_w[d1]));
+
+    const int pos = d_positions[t];
+    const int ridx = pos & (ring_slots - 1);
+    __half* out = swa_ring_all + (static_cast<size_t>(slot) * ring_slots + ridx) * kHcaHeadDim;
+
+    if (d0 < kHcaQkNopeDim) {
+        out[d0] = h0;
+        out[d1] = h1;
+    } else {
+        int pair = (d0 - kHcaQkNopeDim) >> 1;
+        const float* f = rope_hca_cs + static_cast<size_t>(pos) * 64;
+        float cos_v = f[pair * 2];
+        float sin_v = f[pair * 2 + 1];
+        float y0 = __half2float(h0);
+        float y1 = __half2float(h1);
+        out[d0] = __float2half_rn(y0 * cos_v - y1 * sin_v);
+        out[d1] = __float2half_rn(y0 * sin_v + y1 * cos_v);
+    }
+}
+
+__global__ void hca_comp_write_ring_paged_kernel(
+    const float* __restrict__ kv_score, // [T, 1024] FP32
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_positions,
+    __half* __restrict__ comp_ring_all, // [max_slots, 256, 1024] FP16
+    int T) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int slot = d_slot_ids[t];
+    if (slot < 0) return;
+    const int ridx = d_positions[t] & (kHcaCompRingSlots - 1);
+    const float4* src = reinterpret_cast<const float4*>(kv_score + static_cast<size_t>(t) * 1024);
+    uint2* dst = reinterpret_cast<uint2*>(
+        comp_ring_all + (static_cast<size_t>(slot) * kHcaCompRingSlots + ridx) * 1024);
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        float4 v = src[i];
+        uint2 u;
+        __half2* h = reinterpret_cast<__half2*>(&u);
+        h[0] = __floats2half2_rn(v.x, v.y);
+        h[1] = __floats2half2_rn(v.z, v.w);
+        dst[i] = u;
+    }
+}
+
+__global__ void hca_comp_reduce_norm_rope_paged_kernel(
+    const __half* __restrict__ comp_ring_all, // [max_slots, 256, 1024] FP16
+    const float* __restrict__ comp_ape,       // [128, 512]
+    const float* __restrict__ comp_norm_w,    // [512]
+    const float* __restrict__ rope_hca_cs,
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_positions,
+    const int32_t* __restrict__ page_table,
+    int pt_stride,
+    __half* __restrict__ comp_kv_pool,        // [num_pages, 512]
+    int T) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int slot = d_slot_ids[t];
+    if (slot < 0) return;
+    const int pos = d_positions[t];
+    const int seq = pos + 1;
+    if ((seq & 127) != 0) return;
+
+    const int block_id = (seq >> 7) - 1;
+    const int phys_page = page_table[static_cast<size_t>(slot) * pt_stride + block_id];
+    const int ring_base = (pos - 127) & (kHcaCompRingSlots - 1);
+    const __half* slot_ring = comp_ring_all + static_cast<size_t>(slot) * kHcaCompRingSlots * 1024;
+    const int tid = threadIdx.x; // 0..255
+    const int d0 = tid * 2;
+    const int d1 = d0 + 1;
+
+    float mx0 = -FLT_MAX, mx1 = -FLT_MAX;
+    for (int j = 0; j < 128; ++j) {
+        const __half* row = slot_ring + static_cast<size_t>(ring_base + j) * 1024;
+        const float* ape = comp_ape + j * 512;
+        float2 s = __half22float2(*reinterpret_cast<const __half2*>(row + 512 + d0));
+        float2 a = *reinterpret_cast<const float2*>(ape + d0);
+        mx0 = fmaxf(mx0, s.x + a.x);
+        mx1 = fmaxf(mx1, s.y + a.y);
+    }
+
+    float es0 = 0.0f, es1 = 0.0f;
+    float pv0 = 0.0f, pv1 = 0.0f;
+    for (int j = 0; j < 128; ++j) {
+        const __half* row = slot_ring + static_cast<size_t>(ring_base + j) * 1024;
+        const float* ape = comp_ape + j * 512;
+        float2 s = __half22float2(*reinterpret_cast<const __half2*>(row + 512 + d0));
+        float2 v = __half22float2(*reinterpret_cast<const __half2*>(row + d0));
+        float2 a = *reinterpret_cast<const float2*>(ape + d0);
+        float e0 = __expf((s.x + a.x) - mx0);
+        float e1 = __expf((s.y + a.y) - mx1);
+        es0 += e0; pv0 += e0 * v.x;
+        es1 += e1; pv1 += e1 * v.y;
+    }
+    float v0 = pv0 / es0;
+    float v1 = pv1 / es1;
+
+    float sq = v0 * v0 + v1 * v1;
+    unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+    __shared__ float s_sum[8];
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_sum[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float sv = (lane < 8) ? s_sum[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) sv += __shfl_down_sync(mask, sv, off);
+        if (lane == 0) s_sum[0] = rsqrtf(sv / 512.0f + kRmsNormEps);
+    }
+    __syncthreads();
+    const float inv = s_sum[0];
+    v0 *= inv * comp_norm_w[d0];
+    v1 *= inv * comp_norm_w[d1];
+
+    __half* dst = comp_kv_pool + static_cast<size_t>(phys_page) * 512;
+    if (d0 < kHcaQkNopeDim) {
+        dst[d0] = __float2half_rn(v0);
+        dst[d1] = __float2half_rn(v1);
+    } else {
+        int pair = (d0 - kHcaQkNopeDim) >> 1;
+        const float* f = rope_hca_cs + static_cast<size_t>(seq - 128) * 64;
+        float cos_v = f[pair * 2];
+        float sin_v = f[pair * 2 + 1];
+        dst[d0] = __float2half_rn(v0 * cos_v - v1 * sin_v);
+        dst[d1] = __float2half_rn(v0 * sin_v + v1 * cos_v);
+    }
+}
+
+__global__ void hca_comp_reduce_direct_paged_kernel(
+    const float* __restrict__ kv_score, // [span_len, 1024]
+    const float* __restrict__ comp_ape,
+    const float* __restrict__ comp_norm_w,
+    const float* __restrict__ rope_hca_cs,
+    const int32_t* __restrict__ d_positions,
+    const int32_t* __restrict__ slot_page_table, // page_table[slot_id]
+    __half* __restrict__ comp_kv_pool,
+    int span_len) {
+    const int t = 128 + blockIdx.x;
+    if (t >= span_len) return;
+    const int pos = d_positions[t];
+    const int seq = pos + 1;
+    if ((seq & 127) != 0) return;
+
+    const int block_id = (seq >> 7) - 1;
+    const int phys_page = slot_page_table[block_id];
+    const int base_t = t - 127;
+    const int tid = threadIdx.x;
+    const int d0 = tid * 2;
+    const int d1 = d0 + 1;
+
+    float mx0 = -FLT_MAX, mx1 = -FLT_MAX;
+    for (int j = 0; j < 128; ++j) {
+        const float* row = kv_score + static_cast<size_t>(base_t + j) * 1024;
+        const float* ape = comp_ape + j * 512;
+        float2 s = *reinterpret_cast<const float2*>(row + 512 + d0);
+        float2 a = *reinterpret_cast<const float2*>(ape + d0);
+        mx0 = fmaxf(mx0, s.x + a.x);
+        mx1 = fmaxf(mx1, s.y + a.y);
+    }
+
+    float es0 = 0.0f, es1 = 0.0f;
+    float pv0 = 0.0f, pv1 = 0.0f;
+    for (int j = 0; j < 128; ++j) {
+        const float* row = kv_score + static_cast<size_t>(base_t + j) * 1024;
+        const float* ape = comp_ape + j * 512;
+        float2 s = *reinterpret_cast<const float2*>(row + 512 + d0);
+        float2 a = *reinterpret_cast<const float2*>(ape + d0);
+        float2 v = *reinterpret_cast<const float2*>(row + d0);
+        float e0 = __expf((s.x + a.x) - mx0);
+        float e1 = __expf((s.y + a.y) - mx1);
+        es0 += e0; pv0 += e0 * v.x;
+        es1 += e1; pv1 += e1 * v.y;
+    }
+    float v0 = pv0 / es0;
+    float v1 = pv1 / es1;
+
+    float sq = v0 * v0 + v1 * v1;
+    unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+    __shared__ float s_sum[8];
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_sum[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float sv = (lane < 8) ? s_sum[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) sv += __shfl_down_sync(mask, sv, off);
+        if (lane == 0) s_sum[0] = rsqrtf(sv / 512.0f + kRmsNormEps);
+    }
+    __syncthreads();
+    const float inv = s_sum[0];
+    v0 *= inv * comp_norm_w[d0];
+    v1 *= inv * comp_norm_w[d1];
+
+    __half* dst = comp_kv_pool + static_cast<size_t>(phys_page) * 512;
+    if (d0 < kHcaQkNopeDim) {
+        dst[d0] = __float2half_rn(v0);
+        dst[d1] = __float2half_rn(v1);
+    } else {
+        int pair = (d0 - kHcaQkNopeDim) >> 1;
+        const float* f = rope_hca_cs + static_cast<size_t>(seq - 128) * 64;
+        float cos_v = f[pair * 2];
+        float sin_v = f[pair * 2 + 1];
+        dst[d0] = __float2half_rn(v0 * cos_v - v1 * sin_v);
+        dst[d1] = __float2half_rn(v0 * sin_v + v1 * cos_v);
+    }
+}
+
+__global__ void hca_decode_splitk_paged_hmma_kernel(
+    const __half* __restrict__ Q,             // [T, 8, 512]
+    const __half* __restrict__ swa_ring_all,  // [max_slots, 256, 512]
+    const __half* __restrict__ comp_kv_pool,  // [num_pages, 512]
+    const int32_t* __restrict__ page_table,   // [max_slots, pt_stride]
+    int pt_stride,
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_positions,
+    float* __restrict__ part_o,               // [T, splits, 8, 512]
+    float* __restrict__ part_lse,             // [T, splits, 8]
+    int T, int splits) {
+    const int t = blockIdx.x;
+    const int sp = blockIdx.y;
+    if (t >= T) return;
+
+    const int tid = threadIdx.x;
+    const int slot = d_slot_ids[t];
+    if (slot < 0) {
+        if (tid < 8) part_lse[(t * splits + sp) * 8 + tid] = -FLT_MAX;
+        return;
+    }
+
+    const int pos = d_positions[t];
+    const int seq = pos + 1;
+    const int n_swa = (seq < kSwaWindow) ? seq : kSwaWindow;
+    const int swa_start_pos = seq - n_swa;
+    const int n_comp = seq >> 7;
+    const int total_keys = n_swa + n_comp;
+    const int total_tiles = (total_keys + kHcaKvTile - 1) / kHcaKvTile;
+    const int tiles_per_sp = (total_tiles + splits - 1) / splits;
+    const int tile_beg = sp * tiles_per_sp;
+    const int tile_end = min(tile_beg + tiles_per_sp, total_tiles);
+
+    if (tile_beg >= tile_end) {
+        if (tid < 8) part_lse[(t * splits + sp) * 8 + tid] = -FLT_MAX;
+        return;
+    }
+
+    const __half* slot_swa = swa_ring_all + static_cast<size_t>(slot) * kSlotHcaSwaRingSlots * 512;
+    const int32_t* slot_pt = page_table + static_cast<size_t>(slot) * pt_stride;
+
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = (lane >> 2) & 3;
+    const int r8 = (lane & 3) + ((lane >> 4) * 4);
+    const int p = lane & 1;
+    const int q_bit = (lane >> 1) & 1;
+    const int h_bit = (lane >> 4) & 1;
+
+    __shared__ __half sQ[8][520];
+    __shared__ __half sK[kHcaKvTile][520];
+    __shared__ float  sScore[4][8][kHcaKvTile];
+    __shared__ __half sP[8][kHcaKvTile];
+    __shared__ float  sRescale[8];
+    __shared__ float  sMax[8];
+    __shared__ float  sDenom[8];
+
+    const uint4* q_src = reinterpret_cast<const uint4*>(Q + static_cast<size_t>(t) * 8 * 512);
+    for (int i = tid; i < 512; i += 128) {
+        *reinterpret_cast<uint4*>(&sQ[i >> 6][(i & 63) * 8]) = q_src[i];
+    }
+    if (tid < 8) {
+        sMax[tid] = -FLT_MAX;
+        sDenom[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc[4][8];
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[dt][i] = 0.0f;
+
+    for (int tile = tile_beg; tile < tile_end; ++tile) {
+        const int k_base = tile * kHcaKvTile;
+        const int valid_k = min(kHcaKvTile, total_keys - k_base);
+
+        for (int idx = tid; idx < kHcaKvTile * 64; idx += 128) {
+            int j = idx >> 6;
+            int c8 = (idx & 63) * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (j < valid_k) {
+                int gk = k_base + j;
+                const __half* src_k;
+                if (gk < n_swa) {
+                    src_k = slot_swa + static_cast<size_t>((swa_start_pos + gk) & (kSlotHcaSwaRingSlots - 1)) * 512;
+                } else {
+                    int phys_page = __ldg(slot_pt + (gk - n_swa));
+                    src_k = comp_kv_pool + static_cast<size_t>(phys_page) * 512;
+                }
+                v = __ldg(reinterpret_cast<const uint4*>(src_k + c8));
+            }
+            *reinterpret_cast<uint4*>(&sK[j][c8]) = v;
+        }
+        __syncthreads();
+
+        float s0=0,s1=0,s2=0,s3=0,s4=0,s5=0,s6=0,s7=0;
+        const int k_row = grp * 8 + r8;
+        for (int d = wid * 128; d < (wid + 1) * 128; d += 8) {
+            uint4 kv = *reinterpret_cast<const uint4*>(&sK[k_row][d]);
+            uint4 qv = *reinterpret_cast<const uint4*>(&sQ[r8][d]);
+            hmma_m8n8k4(s0,s1,s2,s3,s4,s5,s6,s7, kv.x, kv.y, qv.x, qv.y);
+            hmma_m8n8k4(s0,s1,s2,s3,s4,s5,s6,s7, kv.z, kv.w, qv.z, qv.w);
+        }
+        const int j0 = grp * 8 + p + 4 * h_bit;
+        const int j1 = j0 + 2;
+        const int h0 = q_bit * 2;
+        sScore[wid][h0 + 0][j0] = s0; sScore[wid][h0 + 1][j0] = s1;
+        sScore[wid][h0 + 0][j1] = s2; sScore[wid][h0 + 1][j1] = s3;
+        sScore[wid][h0 + 4][j0] = s4; sScore[wid][h0 + 5][j0] = s5;
+        sScore[wid][h0 + 4][j1] = s6; sScore[wid][h0 + 5][j1] = s7;
+        __syncthreads();
+
+        unsigned mask = 0xffffffffu;
+#pragma unroll
+        for (int hh_off = 0; hh_off < 2; ++hh_off) {
+            int hh = wid * 2 + hh_off;
+            float sc = (lane < valid_k)
+                ? (sScore[0][hh][lane] + sScore[1][hh][lane] +
+                   sScore[2][hh][lane] + sScore[3][hh][lane]) * kHcaSoftmaxScale
+                : -FLT_MAX;
+            float tmax = sc;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(mask, tmax, off));
+            float old_m = sMax[hh];
+            float new_m = fmaxf(old_m, tmax);
+            float rsc = (old_m == -FLT_MAX) ? 0.0f : expf(old_m - new_m);
+            float pr = (lane < valid_k) ? expf(sc - new_m) : 0.0f;
+            float tsum = pr;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tsum += __shfl_xor_sync(mask, tsum, off);
+            sP[hh][lane] = __float2half_rn(pr);
+            if (lane == 0) {
+                sRescale[hh] = rsc;
+                sMax[hh] = new_m;
+                sDenom[hh] = sDenom[hh] * rsc + tsum;
+            }
+        }
+        __syncthreads();
+
+        const float r_m0 = sRescale[h0 + 0], r_m1 = sRescale[h0 + 1];
+        const float r_m4 = sRescale[h0 + 4], r_m5 = sRescale[h0 + 5];
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            acc[dt][0] *= r_m0; acc[dt][1] *= r_m1;
+            acc[dt][2] *= r_m0; acc[dt][3] *= r_m1;
+            acc[dt][4] *= r_m4; acc[dt][5] *= r_m5;
+            acc[dt][6] *= r_m4; acc[dt][7] *= r_m5;
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < kHcaKvTile; kk += 4) {
+            uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sP[r8][kk + 0]);
+            uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sP[r8][kk + 2]);
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                int d_col = wid * 128 + dt * 32 + grp * 8 + r8;
+                __half2 vh0 = __halves2half2(sK[kk + 0][d_col], sK[kk + 1][d_col]);
+                __half2 vh1 = __halves2half2(sK[kk + 2][d_col], sK[kk + 3][d_col]);
+                uint32_t a0, a1;
+                memcpy(&a0, &vh0, 4); memcpy(&a1, &vh1, 4);
+                hmma_m8n8k4(acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3],
+                            acc[dt][4], acc[dt][5], acc[dt][6], acc[dt][7],
+                            a0, a1, p0, p1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int h_idx[8] = {q_bit*2, q_bit*2+1, q_bit*2, q_bit*2+1,
+                          q_bit*2+4, q_bit*2+5, q_bit*2+4, q_bit*2+5};
+    float inv_d[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float den = sDenom[h_idx[i]];
+        inv_d[i] = (den > 0.0f) ? (1.0f / den) : 0.0f;
+    }
+
+    float* po_base = part_o + static_cast<size_t>(t * splits + sp) * 8 * 512;
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        int d0 = wid * 128 + dt * 32 + grp * 8 + p + 4 * h_bit;
+        int d1 = d0 + 2;
+        const int d_idx[8] = {d0, d0, d1, d1, d0, d0, d1, d1};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            po_base[h_idx[i] * 512 + d_idx[i]] = acc[dt][i] * inv_d[i];
+        }
+    }
+    if (tid < 8) {
+        float den = sDenom[tid];
+        part_lse[(t * splits + sp) * 8 + tid] = (den > 0.0f) ? (sMax[tid] + logf(den)) : -FLT_MAX;
+    }
+}
+
+__global__ void hca_build_prefill_bank_paged_kernel(
+    const __half* __restrict__ slot_swa,      // [256, 512]
+    const __half* __restrict__ comp_kv_pool,  // [num_pages, 512]
+    const int32_t* __restrict__ slot_pt,      // [pt_stride]
+    __half* __restrict__ bank,                // [ng, bank_w, 512]
+    int g0_pos, int ng, int bank_w) {
+    const int grp = blockIdx.x;
+    const int col = blockIdx.y;
+    if (grp >= ng || col >= bank_w) return;
+
+    const int first_pos = g0_pos + grp * kHcaPrefillGroup;
+    const int last_pos  = first_pos + kHcaPrefillGroup - 1;
+    const __half* src = nullptr;
+    if (col < kHcaSwaBankW) {
+        int pos_u = (first_pos - (kSwaWindow - 1)) + col;
+        if (pos_u >= 0 && pos_u <= last_pos) {
+            src = slot_swa + static_cast<size_t>(pos_u & (kSlotHcaSwaRingSlots - 1)) * 512;
+        }
+    } else {
+        int blk = col - kHcaSwaBankW;
+        int max_blks = (last_pos + 1) >> 7;
+        if (blk < max_blks) {
+            int phys_page = __ldg(slot_pt + blk);
+            src = comp_kv_pool + static_cast<size_t>(phys_page) * 512;
+        }
+    }
+
+    uint4* dst = reinterpret_cast<uint4*>(
+        bank + (static_cast<size_t>(grp) * bank_w + col) * 512);
+    if (src != nullptr) {
+        const uint4* s = reinterpret_cast<const uint4*>(src);
+        for (int i = threadIdx.x; i < 64; i += blockDim.x) dst[i] = __ldg(s + i);
+    } else {
+        uint4 zero = make_uint4(0, 0, 0, 0);
+        for (int i = threadIdx.x; i < 64; i += blockDim.x) dst[i] = zero;
+    }
+}
+
+struct HcaRingPtrPack {
+    __half* ptr[kNumHcaLayers];
+};
+struct DraftRingPtrPack {
+    __half* ptr[kDsparkNumStages];
+};
+
+template <bool Save>
+__global__ void hca_prefix_snapshot_kernel(
+    HcaRingPtrPack rings,
+    __half* __restrict__ snap_base, // [kNumHcaLayers, 128, 512]
+    int slot_id, int ring_base_off) {
+    const int hi = blockIdx.x; // 0..36
+    const int j  = blockIdx.y; // 0..127
+    const int c  = threadIdx.x; // 0..63 (64 uint4 = 512 FP16 exact!)
+    __half* ring_row = rings.ptr[hi] + (static_cast<size_t>(slot_id) * kSlotHcaSwaRingSlots + ring_base_off + j) * 512;
+    __half* snap_row = snap_base + (static_cast<size_t>(hi) * kSwaWindow + j) * 512;
+    if constexpr (Save) {
+        reinterpret_cast<uint4*>(snap_row)[c] = reinterpret_cast<const uint4*>(ring_row)[c];
+    } else {
+        reinterpret_cast<uint4*>(ring_row)[c] = reinterpret_cast<const uint4*>(snap_row)[c];
+    }
+}
+
+template <bool Save>
+__global__ void draft_prefix_snapshot_kernel(
+    DraftRingPtrPack rings,
+    __half* __restrict__ snap_base, // [kDsparkNumStages, 128, 512]
+    int slot_id, int ring_base_off) {
+    const int s = blockIdx.x; // 0..2
+    const int j = blockIdx.y; // 0..127
+    const int c = threadIdx.x; // 0..63
+    __half* ring_row = rings.ptr[s] + (static_cast<size_t>(slot_id) * kDraftSwaRingSlots + ring_base_off + j) * 512;
+    __half* snap_row = snap_base + (static_cast<size_t>(s) * kSwaWindow + j) * 512;
+    if constexpr (Save) {
+        reinterpret_cast<uint4*>(snap_row)[c] = reinterpret_cast<const uint4*>(ring_row)[c];
+    } else {
+        reinterpret_cast<uint4*>(ring_row)[c] = reinterpret_cast<const uint4*>(snap_row)[c];
+    }
+}
+
+} // namespace
+
+void fused_kv_norm_rope_store_hca_paged(const __half* kv_in,
+                                        const __half* kv_norm_w,
+                                        const float* rope_hca_cs,
+                                        const int32_t* d_slot_ids,
+                                        const int32_t* d_positions,
+                                        __half* swa_ring_all,
+                                        int T, int kv_in_stride, int ring_slots,
+                                        cudaStream_t stream,
+                                        const int32_t* d_accepted_ptr) {
+    if (T <= 0) return;
+    fused_kv_norm_rope_store_hca_paged_kernel<<<T, 256, 0, stream>>>(
+        kv_in, kv_norm_w, rope_hca_cs, d_slot_ids, d_positions,
+        swa_ring_all, T, kv_in_stride, ring_slots, d_accepted_ptr);
+}
+
+void hca_c128_compress_and_store_paged(const float* kv_score,
+                                       const float* comp_ape,
+                                       const float* comp_norm_w,
+                                       const float* rope_hca_cs,
+                                       const int32_t* d_slot_ids,
+                                       const int32_t* d_positions,
+                                       const HcaPagedKv& kv,
+                                       int T,
+                                       const PrefillSeqSpan* spans, int num_spans,
+                                       cudaStream_t stream) {
+    if (T <= 0) return;
+    if (spans == nullptr || num_spans <= 0 || T <= kCompressRatio) {
+        // Batched decode (arbitrary slots, CUDA-Graph safe!) or small chunk <= 128
+        hca_comp_write_ring_paged_kernel<<<T, 256, 0, stream>>>(
+            kv_score, d_slot_ids, d_positions, kv.comp_ring, T);
+        hca_comp_reduce_norm_rope_paged_kernel<<<T, 256, 0, stream>>>(
+            kv.comp_ring, comp_ape, comp_norm_w, rope_hca_cs,
+            d_slot_ids, d_positions, kv.page_table, kv.pt_stride, kv.comp_kv, T);
+        return;
+    }
+
+    // Packed multi-sequence prefill: process each sequence span cleanly (handles >128 parallel direct reduce!)
+    for (int si = 0; si < num_spans; ++si) {
+        const auto& sp = spans[si];
+        if (sp.len <= 0) continue;
+        const float* sp_kv = kv_score + static_cast<size_t>(sp.tok_off) * 1024;
+        const int32_t* sp_slots = d_slot_ids + sp.tok_off;
+        const int32_t* sp_pos = d_positions + sp.tok_off;
+        if (sp.len <= kCompressRatio) {
+            hca_comp_write_ring_paged_kernel<<<sp.len, 256, 0, stream>>>(
+                sp_kv, sp_slots, sp_pos, kv.comp_ring, sp.len);
+            hca_comp_reduce_norm_rope_paged_kernel<<<sp.len, 256, 0, stream>>>(
+                kv.comp_ring, comp_ape, comp_norm_w, rope_hca_cs,
+                sp_slots, sp_pos, kv.page_table, kv.pt_stride, kv.comp_kv, sp.len);
+        } else {
+            // 1. First 128 tokens through ring (combines with any prior partial block)
+            hca_comp_write_ring_paged_kernel<<<kCompressRatio, 256, 0, stream>>>(
+                sp_kv, sp_slots, sp_pos, kv.comp_ring, kCompressRatio);
+            hca_comp_reduce_norm_rope_paged_kernel<<<kCompressRatio, 256, 0, stream>>>(
+                kv.comp_ring, comp_ape, comp_norm_w, rope_hca_cs,
+                sp_slots, sp_pos, kv.page_table, kv.pt_stride, kv.comp_kv, kCompressRatio);
+            // 2. All remaining full 128-token blocks in parallel directly from FP32 kv_score!
+            hca_comp_reduce_direct_paged_kernel<<<sp.len - kCompressRatio, 256, 0, stream>>>(
+                sp_kv, comp_ape, comp_norm_w, rope_hca_cs,
+                sp_pos, kv.page_table + static_cast<size_t>(sp.slot_id) * kv.pt_stride,
+                kv.comp_kv, sp.len);
+            // 3. Persist trailing <=128 tokens into ring for next chunk/decode
+            const int tail_n = std::min(kCompressRatio, sp.len - kCompressRatio);
+            const int tail_off = sp.len - tail_n;
+            hca_comp_write_ring_paged_kernel<<<tail_n, 256, 0, stream>>>(
+                sp_kv + static_cast<size_t>(tail_off) * 1024,
+                sp_slots + tail_off, sp_pos + tail_off, kv.comp_ring, tail_n);
+        }
+    }
+}
+
+void hca_c128_write_ring_only_paged(const float* kv_score,
+                                    const int32_t* d_slot_ids,
+                                    const int32_t* d_positions,
+                                    const HcaPagedKv& kv,
+                                    int T,
+                                    cudaStream_t stream) {
+    if (T <= 0) return;
+    hca_comp_write_ring_paged_kernel<<<T, 256, 0, stream>>>(
+        kv_score, d_slot_ids, d_positions, kv.comp_ring, T);
+}
+
+void hca_attention_forward_paged(const __half* q,
+                                 const HcaPagedKv& kv,
+                                 const float* attn_sink,
+                                 const int32_t* d_slot_ids,
+                                 const int32_t* d_positions,
+                                 int T,
+                                 const PrefillSeqSpan* spans, int num_spans,
+                                 __half* o,
+                                 HcaScratch& sc,
+                                 cublasHandle_t cublas,
+                                 cudaStream_t stream) {
+    if (T <= 0) return;
+
+    auto run_splitk = [&](const __half* q_ptr, const int32_t* sl_ptr, const int32_t* pos_ptr, __half* o_ptr, int n) {
+        if (n <= 0) return;
+        // Adaptive splits keeps T * splits <= 256 (fits existing 8 MB part_o!) & saturates 80 SMs!
+        const int splits = (n <= 16) ? 16 : ((n <= 32) ? 8 : 4);
+        dim3 grid_sp(n, splits);
+        hca_decode_splitk_paged_hmma_kernel<<<grid_sp, 128, 0, stream>>>(
+            q_ptr, kv.swa_ring, kv.comp_kv, kv.page_table, kv.pt_stride,
+            sl_ptr, pos_ptr, sc.part_o, sc.part_lse, n, splits);
+        dim3 grid_red(n, kHcaLocalHeads);
+        hca_decode_splitk_reduce_kernel<<<grid_red, 256, 0, stream>>>(
+            sc.part_o, sc.part_lse, attn_sink, o_ptr, n, splits);
+    };
+
+    // Batched decode / CUDA Graph path (arbitrary per-token slots!)
+    if (spans == nullptr || num_spans <= 0) {
+        run_splitk(q, d_slot_ids, d_positions, o, T);
+        return;
+    }
+
+    // Packed multi-sequence prefill: Grouped-32 cuBLAS per span (>= 32 tok) + split-K tail!
+    const float alpha = 1.0f, beta = 0.0f;
+    for (int si = 0; si < num_spans; ++si) {
+        const auto& sp = spans[si];
+        if (sp.len <= 0) continue;
+        const __half* q_sp = q + static_cast<size_t>(sp.tok_off) * kHcaLocalHeads * kHcaHeadDim;
+        __half*       o_sp = o + static_cast<size_t>(sp.tok_off) * kHcaLocalHeads * kHcaHeadDim;
+        const int32_t* sl_sp  = d_slot_ids + sp.tok_off;
+        const int32_t* pos_sp = d_positions + sp.tok_off;
+
+        if (sp.len < kHcaPrefillGroup) {
+            run_splitk(q_sp, sl_sp, pos_sp, o_sp, sp.len);
+            continue;
+        }
+
+        const __half* slot_swa = kv.swa_ring + static_cast<size_t>(sp.slot_id) * kSlotHcaSwaRingSlots * 512;
+        const int32_t* slot_pt = kv.page_table + static_cast<size_t>(sp.slot_id) * kv.pt_stride;
+
+        const int num_groups = sp.len / kHcaPrefillGroup;
+        const int last_grp_end_pos = sp.pos0 + num_groups * kHcaPrefillGroup - 1;
+        const int max_comp = (last_grp_end_pos + 1) >> 7;
+        const int comp_bank_w = ((max_comp + 15) / 16) * 16;
+        const int bank_w = kHcaSwaBankW + comp_bank_w;
+
+        const size_t bank_per_g   = static_cast<size_t>(bank_w) * kHcaHeadDim * sizeof(__half);
+        const size_t logits_per_g = static_cast<size_t>(kHcaPrefillGroup * kHcaLocalHeads) * bank_w * sizeof(float);
+        const size_t probs_per_g  = static_cast<size_t>(kHcaPrefillGroup * kHcaLocalHeads) * bank_w * sizeof(__half);
+        int chunk_groups = std::min({
+            num_groups,
+            std::max(1, static_cast<int>(sc.bank_cap_bytes / bank_per_g)),
+            std::max(1, static_cast<int>(sc.logits_cap_bytes / logits_per_g)),
+            std::max(1, static_cast<int>(sc.probs_cap_bytes / probs_per_g)),
+        });
+
+        for (int g0 = 0; g0 < num_groups; g0 += chunk_groups) {
+            const int ng = std::min(chunk_groups, num_groups - g0);
+            const int r0 = g0 * kHcaPrefillGroup;
+            const int g0_pos = sp.pos0 + r0;
+
+            dim3 grid_bank(ng, bank_w);
+            hca_build_prefill_bank_paged_kernel<<<grid_bank, 64, 0, stream>>>(
+                slot_swa, kv.comp_kv, slot_pt, sc.bank, g0_pos, ng, bank_w);
+
+            const int M_grp = kHcaPrefillGroup * kHcaLocalHeads; // 256
+            CHECK_CUBLAS(cublasGemmStridedBatchedEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                bank_w, M_grp, kHcaHeadDim,
+                &alpha,
+                sc.bank, CUDA_R_16F, kHcaHeadDim, static_cast<long long>(bank_w) * kHcaHeadDim,
+                q_sp + static_cast<size_t>(r0) * kHcaLocalHeads * kHcaHeadDim,
+                CUDA_R_16F, kHcaHeadDim, static_cast<long long>(M_grp) * kHcaHeadDim,
+                &beta,
+                sc.logits, CUDA_R_32F, bank_w, static_cast<long long>(M_grp) * bank_w,
+                ng, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+            dim3 grid_sm(ng, M_grp);
+            hca_prefill_softmax_kernel<<<grid_sm, 256, 0, stream>>>(
+                sc.logits, attn_sink, sc.probs, g0_pos, ng, bank_w);
+
+            CHECK_CUBLAS(cublasGemmStridedBatchedEx(
+                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                kHcaHeadDim, M_grp, bank_w,
+                &alpha,
+                sc.bank, CUDA_R_16F, kHcaHeadDim, static_cast<long long>(bank_w) * kHcaHeadDim,
+                sc.probs, CUDA_R_16F, bank_w, static_cast<long long>(M_grp) * bank_w,
+                &beta,
+                o_sp + static_cast<size_t>(r0) * kHcaLocalHeads * kHcaHeadDim,
+                CUDA_R_16F, kHcaHeadDim, static_cast<long long>(M_grp) * kHcaHeadDim,
+                ng, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+
+        const int tail_start = num_groups * kHcaPrefillGroup;
+        const int tail_T = sp.len - tail_start;
+        if (tail_T > 0) {
+            run_splitk(q_sp + static_cast<size_t>(tail_start) * kHcaLocalHeads * kHcaHeadDim,
+                       sl_sp + tail_start, pos_sp + tail_start,
+                       o_sp + static_cast<size_t>(tail_start) * kHcaLocalHeads * kHcaHeadDim,
+                       tail_T);
+        }
+    }
+}
+
+void kv_save_prefix_snapshot(__half* const hca_swa_rings[kNumHcaLayers],
+                             __half* const draft_swa_rings[kDsparkNumStages],
+                             __half* prefix_hca_snap,
+                             __half* prefix_draft_snap,
+                             int slot_id, int snap_id, int end_pos_exclusive,
+                             bool save_draft, cudaStream_t stream) {
+    if (slot_id < 0 || snap_id < 0 || end_pos_exclusive < kSwaWindow) return;
+    // end_pos_exclusive is a multiple of 128 => (end_pos - 128) & 255 is 0 or 128 (100% contiguous!)
+    const int ring_base = (end_pos_exclusive - kSwaWindow) & (kSlotHcaSwaRingSlots - 1);
+    HcaRingPtrPack hp{};
+    for (int i = 0; i < kNumHcaLayers; ++i) hp.ptr[i] = hca_swa_rings[i];
+    __half* h_snap = prefix_hca_snap + static_cast<size_t>(snap_id) * kNumHcaLayers * kSwaWindow * kHcaHeadDim;
+    hca_prefix_snapshot_kernel<true><<<dim3(kNumHcaLayers, kSwaWindow), 64, 0, stream>>>(
+        hp, h_snap, slot_id, ring_base);
+
+    if (save_draft && slot_id < kDsparkMaxSlots && draft_swa_rings != nullptr && prefix_draft_snap != nullptr) {
+        DraftRingPtrPack dp{};
+        for (int s = 0; s < kDsparkNumStages; ++s) dp.ptr[s] = draft_swa_rings[s];
+        __half* d_snap = prefix_draft_snap + static_cast<size_t>(snap_id) * kDsparkNumStages * kSwaWindow * kHcaHeadDim;
+        const int dring_base = (end_pos_exclusive - kSwaWindow) & (kDraftSwaRingSlots - 1);
+        draft_prefix_snapshot_kernel<true><<<dim3(kDsparkNumStages, kSwaWindow), 64, 0, stream>>>(
+            dp, d_snap, slot_id, dring_base);
+    }
+}
+
+void kv_restore_prefix_snapshot(__half* const hca_swa_rings[kNumHcaLayers],
+                                __half* const draft_swa_rings[kDsparkNumStages],
+                                const __half* prefix_hca_snap,
+                                const __half* prefix_draft_snap,
+                                int slot_id, int snap_id, int end_pos_exclusive,
+                                bool restore_draft, cudaStream_t stream) {
+    if (slot_id < 0 || snap_id < 0 || end_pos_exclusive < kSwaWindow) return;
+    const int ring_base = (end_pos_exclusive - kSwaWindow) & (kSlotHcaSwaRingSlots - 1);
+    HcaRingPtrPack hp{};
+    for (int i = 0; i < kNumHcaLayers; ++i) hp.ptr[i] = hca_swa_rings[i];
+    __half* h_snap = const_cast<__half*>(
+        prefix_hca_snap + static_cast<size_t>(snap_id) * kNumHcaLayers * kSwaWindow * kHcaHeadDim);
+    hca_prefix_snapshot_kernel<false><<<dim3(kNumHcaLayers, kSwaWindow), 64, 0, stream>>>(
+        hp, h_snap, slot_id, ring_base);
+
+    if (restore_draft && slot_id < kDsparkMaxSlots && draft_swa_rings != nullptr && prefix_draft_snap != nullptr) {
+        DraftRingPtrPack dp{};
+        for (int s = 0; s < kDsparkNumStages; ++s) dp.ptr[s] = draft_swa_rings[s];
+        __half* d_snap = const_cast<__half*>(
+            prefix_draft_snap + static_cast<size_t>(snap_id) * kDsparkNumStages * kSwaWindow * kHcaHeadDim);
+        const int dring_base = (end_pos_exclusive - kSwaWindow) & (kDraftSwaRingSlots - 1);
+        draft_prefix_snapshot_kernel<false><<<dim3(kDsparkNumStages, kSwaWindow), 64, 0, stream>>>(
+            dp, d_snap, slot_id, dring_base);
+    }
 }
 
 } // namespace ernie55

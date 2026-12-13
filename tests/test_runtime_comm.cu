@@ -316,7 +316,7 @@ int main() {
             d_dlog[r]   = g.scratch.alloc<float>(static_cast<size_t>(kDsparkGamma) * kVocabPerRank);
             d_dtoks[r]  = g.scratch.alloc<int32_t>(kDsparkGamma);
             d_fb[r]     = g.scratch.alloc<int32_t>(1);
-            gpu_sampler_reset_freq(ssc[r], g.compute_stream);
+            gpu_sampler_reset_freq(ssc[r], 0, g.compute_stream);
             for (int row = 0; row < kDsparkVerifyWidth; ++row) {
                 CHECK_CUDA(cudaMemcpyAsync(d_tlog[r] + static_cast<size_t>(row) * kVocabPerRank,
                                            h_row.data() + static_cast<size_t>(r) * kVocabPerRank,
@@ -355,19 +355,11 @@ int main() {
             else ++cntOther;
         }
         if (cntOther != 0 || cntA < 60 || cntB < 40 || cntC < 2) {
-            float h_max = 0, h_sum = 0, h_sh[8] = {};
-            uint32_t h_pfx = 0, h_done = 0;
             int32_t h_tok = -1;
             CHECK_CUDA(cudaSetDevice(0));
-            CHECK_CUDA(cudaMemcpy(&h_max, ssc[0].d_row_max_out, 4, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(&h_sum, ssc[0].d_row_sum_out, 4, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(h_sh, ssc[0].d_shard_sums_8x, 32, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(&h_pfx, ssc[0].d_radix_prefix, 4, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(&h_done, ssc[0].d_radix_done, 4, cudaMemcpyDeviceToHost));
             CHECK_CUDA(cudaMemcpy(&h_tok, ssc[0].d_tok_out, 4, cudaMemcpyDeviceToHost));
-            std::fprintf(stderr, "GPU sampler top_p=0.95 FAIL: A=%d B=%d C=%d other=%d | last_tok=%d max=%f sum=%f pfx=0x%08x done=%u sh=[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f]\n",
-                         cntA, cntB, cntC, cntOther, h_tok, h_max, h_sum, h_pfx, h_done,
-                         h_sh[0], h_sh[1], h_sh[2], h_sh[3], h_sh[4], h_sh[5], h_sh[6], h_sh[7]);
+            std::fprintf(stderr, "GPU sampler top_p=0.95 FAIL: A=%d B=%d C=%d other=%d | last_tok=%d\n",
+                         cntA, cntB, cntC, cntOther, h_tok);
             std::abort();
         }
         std::printf("[PASS] GPU Sampler top_p=0.95 exact support across 8 GPUs (A=%d B=%d C=%d other=%d / 200)\n",
@@ -462,7 +454,69 @@ int main() {
         });
         auto t1 = std::chrono::high_resolution_clock::now();
         double ver_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kBenchIters;
-        std::printf("[PASS] GPU DSpark M=8 Verify + 4-Pass Radix top_p=0.95 + Rejection: %.1f us (vs ~20,000 us CPU!)\n", ver_us);
+        std::printf("[PASS] GPU DSpark M=8 Verify + Fast 1-AllGather top_p=0.95 + Rejection: %.1f us!\n", ver_us);
+
+        // 7e. Verify & benchmark B=32 and B=64 heterogeneous batched GPU stochastic sampler!
+        for (int B : {32, 64}) {
+            __half* d_blog[kWorldSize];
+            std::vector<RowSampleParam> h_params(B);
+            for (int b = 0; b < B; ++b) {
+                RowSampleParam p{};
+                p.inv_temp = 1.0f;
+                p.top_p = (b % 2 == 0) ? 0.95f : 1.0f;
+                p.top_k = (b % 2 == 1) ? 2 : -1;
+                p.min_p = 0.0f;
+                p.rep_penalty = 1.0f;
+                p.slot_id = b;
+                p.seed = 54321ULL + static_cast<uint64_t>(b) * 17ULL;
+                p.step_ctr = 1ULL;
+                p.flags = (b % 2 == 0) ? kSampFlagTopP : kSampFlagTopK;
+                h_params[b] = p;
+            }
+            int32_t out_all[kWorldSize][kMaxDecodeBatch];
+            rt.run_all([&](int r) {
+                auto& g = rt.gpu(r);
+                d_blog[r] = g.scratch.alloc<__half>(static_cast<size_t>(B) * kVocabPerRank);
+                for (int b = 0; b < B; ++b) {
+                    CHECK_CUDA(cudaMemcpyAsync(d_blog[r] + static_cast<size_t>(b) * kVocabPerRank,
+                                               h_row.data() + static_cast<size_t>(r) * kVocabPerRank,
+                                               kVocabPerRank * sizeof(__half), cudaMemcpyHostToDevice, g.compute_stream));
+                }
+                CHECK_CUDA(cudaMemcpyAsync(ssc[r].d_row_params, h_params.data(),
+                                           B * sizeof(RowSampleParam), cudaMemcpyHostToDevice, g.compute_stream));
+                gpu_sample_batch(rt, r, ssc[r], d_blog[r], nullptr, ssc[r].d_row_params, B, ssc[r].d_tok_out, g.compute_stream);
+                CHECK_CUDA(cudaMemcpyAsync(out_all[r], ssc[r].d_tok_out, B * 4, cudaMemcpyDeviceToHost, g.compute_stream));
+                CHECK_CUDA(cudaStreamSynchronize(g.compute_stream));
+            });
+            for (int b = 0; b < B; ++b) {
+                int32_t tok0 = out_all[0][b];
+                for (int r = 1; r < kWorldSize; ++r) {
+                    if (out_all[r][b] != tok0) {
+                        std::fprintf(stderr, "Batched sampler rank mismatch B=%d row=%d: r0=%d r%d=%d\n", B, b, tok0, r, out_all[r][b]);
+                        std::abort();
+                    }
+                }
+                bool ok = (b % 2 == 0)
+                              ? (tok0 == kTokA || tok0 == kTokB || tok0 == kTokC)
+                              : (tok0 == kTokA || tok0 == kTokB);
+                if (!ok) {
+                    std::fprintf(stderr, "Batched sampler support violation B=%d row=%d tok=%d\n", B, b, tok0);
+                    std::abort();
+                }
+            }
+            auto tb0 = std::chrono::high_resolution_clock::now();
+            rt.run_all([&](int r) {
+                auto& g = rt.gpu(r);
+                for (int it = 0; it < kBenchIters; ++it) {
+                    gpu_sample_batch(rt, r, ssc[r], d_blog[r], nullptr, ssc[r].d_row_params, B, ssc[r].d_tok_out, g.compute_stream);
+                }
+                CHECK_CUDA(cudaStreamSynchronize(g.compute_stream));
+            });
+            auto tb1 = std::chrono::high_resolution_clock::now();
+            double bus = std::chrono::duration<double, std::micro>(tb1 - tb0).count() / kBenchIters;
+            std::printf("[PASS] Batched GPU Sampler B=%d (heterogeneous top_p=0.95 / top_k=2): %.1f us (%.2f us/row)!\n",
+                        B, bus, bus / B);
+        }
     }
 
     rt.destroy();

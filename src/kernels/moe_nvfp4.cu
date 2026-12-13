@@ -202,7 +202,7 @@ __global__ void moe_decode_w13_situ_kernel(
     const uint8_t* __restrict__ active_mask,
     __half* __restrict__ inter_out,        // [80, 8, 256]
     int M) {
-    const int u = blockIdx.x;
+    const int u = blockIdx.y;
     if (u >= *d_num_unique) return;
 
     const int e = active_exp[u];
@@ -214,7 +214,7 @@ __global__ void moe_decode_w13_situ_kernel(
     const int lane = tid & 31;
     const int grp = (lane >> 2) & 3;
     const int r8 = (lane & 3) + ((lane >> 4) * 4);
-    const int n_local = blockIdx.y * 8;
+    const int n_local = blockIdx.x * 8;
     const int n_full = is_w3 ? (kMoeInterPerRank + n_local) : n_local;
 
     constexpr int kNFull = 2 * kMoeInterPerRank; // 512
@@ -317,7 +317,7 @@ __global__ void moe_decode_w2_combine_kernel(
     const float* __restrict__ active_w,    // [80, 8]
     float* __restrict__ routed_f32,        // [M, 2048]
     int M) {
-    const int u = blockIdx.x;
+    const int u = blockIdx.y;
     if (u >= *d_num_unique) return;
 
     const int e = active_exp[u];
@@ -327,7 +327,7 @@ __global__ void moe_decode_w2_combine_kernel(
     const int lane = tid & 31;
     const int grp = (lane >> 2) & 3;
     const int r8 = (lane & 3) + ((lane >> 4) * 4);
-    const int n_base = blockIdx.y * 32 + wid * 8;
+    const int n_base = blockIdx.x * 32 + wid * 8;
     if (n_base >= kMoeLatentSize) return;
 
     constexpr int kKG = kMoeInterPerRank / 16; // 16 -> 4 iterations of 4 K-groups
@@ -418,7 +418,8 @@ __global__ void moe_prefill_count_kernel(const int32_t* __restrict__ topk_ids,
     }
 }
 
-// Parallel 256-thread prefix sum + TILE_M=32 tile descriptor builder (< 10 us!)
+// Parallel 256-thread prefix sum + TILE_M tile descriptor builder (< 10 us!)
+template <int TILE_M>
 __global__ void moe_prefill_prefix_and_tiles_kernel(
     const int32_t* __restrict__ exp_counts,
     int32_t* __restrict__ exp_offsets,
@@ -437,8 +438,8 @@ __global__ void moe_prefill_prefix_and_tiles_kernel(
     int c1 = exp_counts[tid + 256];
     s_c[tid] = c0;
     s_c[tid + 256] = c1;
-    s_nt[tid] = (c0 + 31) >> 5;
-    s_nt[tid + 256] = (c1 + 31) >> 5;
+    s_nt[tid] = (c0 + (TILE_M - 1)) / TILE_M;
+    s_nt[tid + 256] = (c1 + (TILE_M - 1)) / TILE_M;
     __syncthreads();
 
     if (tid < 32) {
@@ -482,10 +483,241 @@ __global__ void moe_prefill_prefix_and_tiles_kernel(
         int toff = s_toff[e];
         exp_offsets[e] = off;
         exp_cursor[e] = off;
-        for (int s = 0, k = 0; s < c; s += 32, ++k) {
+        for (int s = 0, k = 0; s < c; s += TILE_M, ++k) {
             tile_exp[toff + k] = e;
             tile_start[toff + k] = off + s;
-            tile_count[toff + k] = min(32, c - s);
+            tile_count[toff + k] = min(TILE_M, c - s);
+        }
+    }
+}
+
+// ============================================================================
+// 2b. BATCHED DECODE (M = 9..64) K-Quadpair TILE_M=8 NVFP4 MoE!
+//     - Grid: (N-blocks, max_tiles) -> expert-major streaming, ZERO atomicAdd column contention!
+//     - W13: WARPS_K_HALF=2 (4 warps = 128 threads, 16 K-iters, max SM occupancy)
+//     - W2:  4 warps = 128 threads (32 N-rows/CTA) + 4-pair preloaded tok4/rw4 scatter
+// ============================================================================
+template <int WARPS_K_HALF>
+__global__ void moe_batched8_w13_situ_kernel(
+    const __half* __restrict__ latent,     // [T, 2048]
+    const uint64_t* __restrict__ w13_q,    // [512, 64, 128, 8]
+    const uint8_t* __restrict__ w13_scale, // [512, 64, 128, 8]
+    const float* __restrict__ w13_scale2,  // [512, 2]
+    const int32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ tile_exp,
+    const int32_t* __restrict__ tile_start,
+    const int32_t* __restrict__ tile_count,
+    const int32_t* __restrict__ sorted_tok,
+    __half* __restrict__ inter_out) {      // [T*10, 256]
+    const int tile_id = blockIdx.y;
+    if (tile_id >= *d_num_tiles) return;
+
+    const int e = tile_exp[tile_id];
+    const int t_start = tile_start[tile_id];
+    const int t_cnt = tile_count[tile_id];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int is_w3 = (wid >= WARPS_K_HALF) ? 1 : 0;
+    const int kwid = is_w3 ? (wid - WARPS_K_HALF) : wid;
+    const int lane = tid & 31;
+    const int grp = (lane >> 2) & 3;
+    const int r8 = (lane & 3) + ((lane >> 4) * 4);
+    const int n_local = blockIdx.x * 8;
+    const int n_full = is_w3 ? (kMoeInterPerRank + n_local) : n_local;
+
+    constexpr int kNFull = 2 * kMoeInterPerRank;
+    constexpr int kKG = kMoeLatentSize / 16;
+    const size_t exp_stride = static_cast<size_t>(kNFull) * kKG;
+    const uint64_t* e_q = w13_q + static_cast<size_t>(e) * exp_stride
+                        + static_cast<size_t>(n_full >> 3) * kKG * 8;
+    const uint8_t*  e_s = w13_scale + static_cast<size_t>(e) * exp_stride
+                        + static_cast<size_t>(n_full >> 3) * kKG * 8;
+
+    const bool active_row = (r8 < t_cnt);
+    const int tok_r8 = active_row ? __ldg(sorted_tok + t_start + r8) : 0;
+    const uint4* X_row = reinterpret_cast<const uint4*>(
+        latent + static_cast<size_t>(tok_r8) * kMoeLatentSize);
+
+    float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+
+    for (int kg = kwid * 4 + grp; kg < kKG; kg += WARPS_K_HALF * 4) {
+        size_t off = static_cast<size_t>(kg) * 8 + r8;
+        uint64_t w64 = __ldg(e_q + off);
+        uint32_t sc_u8 = __ldg(e_s + off);
+        uint4 x0 = active_row ? __ldg(X_row + kg * 2)     : make_uint4(0, 0, 0, 0);
+        uint4 x1 = active_row ? __ldg(X_row + kg * 2 + 1) : make_uint4(0, 0, 0, 0);
+        __half2 sc2 = __half2half2(decode_e4m3_scale_x128(sc_u8));
+        uint32_t wlo = static_cast<uint32_t>(w64);
+        uint32_t whi = static_cast<uint32_t>(w64 >> 32);
+
+        uint32_t a0 = unpack_nvfp4_scaled(wlo & 0xFFu, sc2);
+        uint32_t a1 = unpack_nvfp4_scaled((wlo >> 8) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a0, a1, x0.x, x0.y);
+        uint32_t a2 = unpack_nvfp4_scaled((wlo >> 16) & 0xFFu, sc2);
+        uint32_t a3 = unpack_nvfp4_scaled((wlo >> 24) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a2, a3, x0.z, x0.w);
+
+        uint32_t a4 = unpack_nvfp4_scaled(whi & 0xFFu, sc2);
+        uint32_t a5 = unpack_nvfp4_scaled((whi >> 8) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a4, a5, x1.x, x1.y);
+        uint32_t a6 = unpack_nvfp4_scaled((whi >> 16) & 0xFFu, sc2);
+        uint32_t a7 = unpack_nvfp4_scaled((whi >> 24) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a6, a7, x1.z, x1.w);
+    }
+
+    unsigned mask = 0xffffffffu;
+    float d[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        d[i] += __shfl_xor_sync(mask, d[i], 4);
+        d[i] += __shfl_xor_sync(mask, d[i], 8);
+    }
+
+    __shared__ float smem[2][WARPS_K_HALF][8][8];
+    if (grp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) smem[is_w3][kwid][r8][i] = d[i];
+    }
+    __syncthreads();
+
+    if (wid == 0 && grp == 0) {
+        const float s2_w1 = w13_scale2[e * 2 + 0];
+        const float s2_w3 = w13_scale2[e * 2 + 1];
+        const int p = lane & 1;
+        const int q = (lane >> 1) & 1;
+        const int h = (lane >> 4) & 1;
+        const int n0 = n_local + p + 4 * h;
+        const int n1 = n0 + 2;
+        const int m_idx[8] = {q * 2, q * 2 + 1, q * 2, q * 2 + 1,
+                              q * 2 + 4, q * 2 + 5, q * 2 + 4, q * 2 + 5};
+        const int n_idx[8] = {n0, n0, n1, n1, n0, n0, n1, n1};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int m = m_idx[i];
+            if (m < t_cnt) {
+                float gv = smem[0][0][r8][i];
+                float uv = smem[1][0][r8][i];
+#pragma unroll
+                for (int w = 1; w < WARPS_K_HALF; ++w) {
+                    gv += smem[0][w][r8][i];
+                    uv += smem[1][w][r8][i];
+                }
+                inter_out[static_cast<size_t>(t_start + m) * kMoeInterPerRank + n_idx[i]] =
+                    __float2half_rn(situ_f32(gv * s2_w1, uv * s2_w3));
+            }
+        }
+    }
+}
+
+__global__ void moe_batched8_w2_scatter_kernel(
+    const __half* __restrict__ inter_in,   // [T*10, 256]
+    const uint64_t* __restrict__ w2_q,     // [512, 256, 16, 8]
+    const uint8_t* __restrict__ w2_scale,  // [512, 256, 16, 8]
+    const float* __restrict__ w2_scale2,   // [512]
+    const int32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ tile_exp,
+    const int32_t* __restrict__ tile_start,
+    const int32_t* __restrict__ tile_count,
+    const int32_t* __restrict__ sorted_tok,
+    const float* __restrict__ sorted_w,
+    float* __restrict__ routed_f32) {      // [T, 2048]
+    const int tile_id = blockIdx.y;
+    if (tile_id >= *d_num_tiles) return;
+
+    const int e = tile_exp[tile_id];
+    const int t_start = tile_start[tile_id];
+    const int t_cnt = tile_count[tile_id];
+    const int tid = threadIdx.x; // 0..127 (4 warps = 32 N-rows/CTA!)
+    const int wid = tid >> 5;    // 0..3
+    const int lane = tid & 31;
+    const int grp = (lane >> 2) & 3;
+    const int r8 = (lane & 3) + ((lane >> 4) * 4);
+    const int n_base = blockIdx.x * 32 + wid * 8;
+    if (n_base >= kMoeLatentSize) return;
+
+    constexpr int kKG = kMoeInterPerRank / 16; // 16
+    const size_t exp_stride = static_cast<size_t>(kMoeLatentSize) * kKG;
+    const uint64_t* e_q = w2_q + static_cast<size_t>(e) * exp_stride
+                        + static_cast<size_t>(n_base >> 3) * kKG * 8;
+    const uint8_t*  e_s = w2_scale + static_cast<size_t>(e) * exp_stride
+                        + static_cast<size_t>(n_base >> 3) * kKG * 8;
+
+    const bool active_row = (r8 < t_cnt);
+    const uint4* X_row = reinterpret_cast<const uint4*>(
+        inter_in + static_cast<size_t>(t_start + (active_row ? r8 : 0)) * kMoeInterPerRank);
+
+    float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        int kg = it * 4 + grp;
+        size_t off = static_cast<size_t>(kg) * 8 + r8;
+        uint64_t w64 = __ldg(e_q + off);
+        uint32_t sc_u8 = __ldg(e_s + off);
+        uint4 x0 = active_row ? __ldg(X_row + kg * 2)     : make_uint4(0, 0, 0, 0);
+        uint4 x1 = active_row ? __ldg(X_row + kg * 2 + 1) : make_uint4(0, 0, 0, 0);
+        __half2 sc2 = __half2half2(decode_e4m3_scale_x128(sc_u8));
+        uint32_t wlo = static_cast<uint32_t>(w64);
+        uint32_t whi = static_cast<uint32_t>(w64 >> 32);
+
+        uint32_t a0 = unpack_nvfp4_scaled(wlo & 0xFFu, sc2);
+        uint32_t a1 = unpack_nvfp4_scaled((wlo >> 8) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a0, a1, x0.x, x0.y);
+        uint32_t a2 = unpack_nvfp4_scaled((wlo >> 16) & 0xFFu, sc2);
+        uint32_t a3 = unpack_nvfp4_scaled((wlo >> 24) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a2, a3, x0.z, x0.w);
+
+        uint32_t a4 = unpack_nvfp4_scaled(whi & 0xFFu, sc2);
+        uint32_t a5 = unpack_nvfp4_scaled((whi >> 8) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a4, a5, x1.x, x1.y);
+        uint32_t a6 = unpack_nvfp4_scaled((whi >> 16) & 0xFFu, sc2);
+        uint32_t a7 = unpack_nvfp4_scaled((whi >> 24) & 0xFFu, sc2);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, a6, a7, x1.z, x1.w);
+    }
+
+    unsigned mask = 0xffffffffu;
+    float d[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        d[i] += __shfl_xor_sync(mask, d[i], 4);
+        d[i] += __shfl_xor_sync(mask, d[i], 8);
+    }
+
+    if (grp == 0) {
+        const float s2 = w2_scale2[e];
+        const int p = lane & 1;
+        const int q = (lane >> 1) & 1;
+        const int h = (lane >> 4) & 1;
+        const int n0 = n_base + p + 4 * h;
+        const int n1 = n0 + 2;
+        const int m_uniq[4] = {q * 2, q * 2 + 1, q * 2 + 4, q * 2 + 5};
+        int   tok4[4];
+        float rw4[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (m_uniq[u] < t_cnt) {
+                tok4[u] = __ldg(sorted_tok + t_start + m_uniq[u]);
+                rw4[u]  = __ldg(sorted_w + t_start + m_uniq[u]) * s2;
+            } else {
+                tok4[u] = -1;
+                rw4[u]  = 0.0f;
+            }
+        }
+        if (tok4[0] >= 0) {
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[0]) * kMoeLatentSize + n0], d[0] * rw4[0]);
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[0]) * kMoeLatentSize + n1], d[2] * rw4[0]);
+        }
+        if (tok4[1] >= 0) {
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[1]) * kMoeLatentSize + n0], d[1] * rw4[1]);
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[1]) * kMoeLatentSize + n1], d[3] * rw4[1]);
+        }
+        if (tok4[2] >= 0) {
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[2]) * kMoeLatentSize + n0], d[4] * rw4[2]);
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[2]) * kMoeLatentSize + n1], d[6] * rw4[2]);
+        }
+        if (tok4[3] >= 0) {
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[3]) * kMoeLatentSize + n0], d[5] * rw4[3]);
+            atomicAdd(&routed_f32[static_cast<size_t>(tok4[3]) * kMoeLatentSize + n1], d[7] * rw4[3]);
         }
     }
 }
@@ -520,13 +752,13 @@ __global__ void moe_prefill_w13_situ_kernel(
     const int32_t* __restrict__ tile_count,
     const int32_t* __restrict__ sorted_tok,
     __half* __restrict__ inter_out) {      // [T*10, 256]
-    const int tile_id = blockIdx.x;
+    const int tile_id = blockIdx.y;
     if (tile_id >= *d_num_tiles) return;
 
     const int e = tile_exp[tile_id];
     const int t_start = tile_start[tile_id];
     const int t_cnt = tile_count[tile_id];
-    const int nb64 = blockIdx.y;
+    const int nb64 = blockIdx.x;
 
     const int tid = threadIdx.x; // 0..127
     const int wid = tid >> 5;    // 0,1 = W1; 2,3 = W3
@@ -676,13 +908,13 @@ __global__ void moe_prefill_w2_scatter_kernel(
     const int32_t* __restrict__ sorted_tok,
     const float* __restrict__ sorted_w,
     float* __restrict__ routed_f32) {      // [T, 2048]
-    const int tile_id = blockIdx.x;
+    const int tile_id = blockIdx.y;
     if (tile_id >= *d_num_tiles) return;
 
     const int e = tile_exp[tile_id];
     const int t_start = tile_start[tile_id];
     const int t_cnt = tile_count[tile_id];
-    const int nb128 = blockIdx.y;
+    const int nb128 = blockIdx.x;
 
     const int tid = threadIdx.x; // 0..127
     const int wid = tid >> 5;    // 0..3 -> 128 N-rows/CTA
@@ -807,7 +1039,7 @@ MoeScratch alloc_moe_scratch(GpuArena& arena, int max_T) {
     sc.active_w      = arena.alloc<float>(kMaxUniqueDecodeExperts * kMaxDecodeM);
     sc.decode_inter  = arena.alloc<__half>(static_cast<size_t>(kMaxUniqueDecodeExperts) * kMaxDecodeM * kMoeInterPerRank);
 
-    int max_tiles = kNumExperts + (max_T * kTopK + 31) / 32 + 16;
+    int max_tiles = kNumExperts + (max_T * kTopK + 7) / 8 + 16;
     sc.exp_counts    = arena.alloc<int32_t>(kNumExperts);
     sc.exp_offsets   = arena.alloc<int32_t>(kNumExperts + 1);
     sc.exp_cursor    = arena.alloc<int32_t>(kNumExperts);
@@ -852,13 +1084,13 @@ void moe_nvfp4_forward(const __half* latent,
             topk_weights, topk_ids, T,
             sc.d_num_unique, sc.active_exp, sc.active_mask, sc.active_w);
 
-        dim3 grid_w13(kMaxUniqueDecodeExperts, kMoeInterPerRank / 8); // (80, 32)
+        dim3 grid_w13(kMoeInterPerRank / 8, kMaxUniqueDecodeExperts); // (32, 80)
         moe_decode_w13_situ_kernel<2><<<grid_w13, 128, 0, stream>>>(
             latent, w.w13_q, w.w13_scale, w.w13_scale2,
             sc.d_num_unique, sc.active_exp, sc.active_mask,
             sc.decode_inter, T);
 
-        dim3 grid_w2(kMaxUniqueDecodeExperts, kMoeLatentSize / 32); // (80, 64)
+        dim3 grid_w2(kMoeLatentSize / 32, kMaxUniqueDecodeExperts); // (64, 80)
         moe_decode_w2_combine_kernel<<<grid_w2, 128, 0, stream>>>(
             sc.decode_inter, w.w2_q, w.w2_scale, w.w2_scale2,
             sc.d_num_unique, sc.active_exp, sc.active_mask, sc.active_w,
@@ -875,27 +1107,58 @@ void moe_nvfp4_forward(const __half* latent,
     CHECK_CUDA(cudaMemsetAsync(sc.exp_counts, 0, kNumExperts * sizeof(int32_t), stream));
     moe_prefill_count_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, sc.exp_counts, total_pairs);
-    moe_prefill_prefix_and_tiles_kernel<<<1, 256, 0, stream>>>(
+
+    // Batched decode (T = 9..64): K-Quadpair TILE_M=8 with expert-major (N, tile) grid!
+    if (T <= kMaxDecodeBatch) {
+        moe_prefill_prefix_and_tiles_kernel<8><<<1, 256, 0, stream>>>(
+            sc.exp_counts, sc.exp_offsets, sc.exp_cursor,
+            sc.tile_exp, sc.tile_start, sc.tile_count, sc.d_num_tiles);
+        moe_prefill_scatter_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
+            topk_ids, topk_weights, sc.exp_cursor, sc.sorted_tok, sc.sorted_w, total_pairs);
+
+        const int max_tiles = std::min(kNumExperts + (total_pairs + 7) / 8, total_pairs);
+        dim3 grid_w13(kMoeInterPerRank / 8, max_tiles); // (32, max_tiles)
+        moe_batched8_w13_situ_kernel<2><<<grid_w13, 128, 0, stream>>>(
+            latent, w.w13_q, w.w13_scale, w.w13_scale2,
+            sc.d_num_tiles, sc.tile_exp, sc.tile_start, sc.tile_count, sc.sorted_tok,
+            sc.prefill_inter);
+
+        dim3 grid_w2(kMoeLatentSize / 32, max_tiles); // (64, max_tiles)
+        moe_batched8_w2_scatter_kernel<<<grid_w2, 128, 0, stream>>>(
+            sc.prefill_inter, w.w2_q, w.w2_scale, w.w2_scale2,
+            sc.d_num_tiles, sc.tile_exp, sc.tile_start, sc.tile_count,
+            sc.sorted_tok, sc.sorted_w, sc.routed_f32);
+
+        if (routed_out != nullptr) {
+            f32_to_fp16_vec_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+                sc.routed_f32, routed_out, out_elems);
+        }
+        return;
+    }
+
+    moe_prefill_prefix_and_tiles_kernel<32><<<1, 256, 0, stream>>>(
         sc.exp_counts, sc.exp_offsets, sc.exp_cursor,
         sc.tile_exp, sc.tile_start, sc.tile_count, sc.d_num_tiles);
     moe_prefill_scatter_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, sc.exp_cursor, sc.sorted_tok, sc.sorted_w, total_pairs);
 
     const int max_tiles = kNumExperts + (total_pairs + 31) / 32;
-    dim3 grid_w13(max_tiles, kMoeInterPerRank / 64); // (max_tiles, 4)
+    dim3 grid_w13(kMoeInterPerRank / 64, max_tiles); // (4, max_tiles)
     moe_prefill_w13_situ_kernel<<<grid_w13, 128, 0, stream>>>(
         latent, w.w13_q, w.w13_scale, w.w13_scale2,
         sc.d_num_tiles, sc.tile_exp, sc.tile_start, sc.tile_count, sc.sorted_tok,
         sc.prefill_inter);
 
-    dim3 grid_w2(max_tiles, kMoeLatentSize / 128); // (max_tiles, 16)
+    dim3 grid_w2(kMoeLatentSize / 128, max_tiles); // (16, max_tiles)
     moe_prefill_w2_scatter_kernel<<<grid_w2, 128, 0, stream>>>(
         sc.prefill_inter, w.w2_q, w.w2_scale, w.w2_scale2,
         sc.d_num_tiles, sc.tile_exp, sc.tile_start, sc.tile_count,
         sc.sorted_tok, sc.sorted_w, sc.routed_f32);
 
-    f32_to_fp16_vec_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
-        sc.routed_f32, routed_out, out_elems);
+    if (routed_out != nullptr) {
+        f32_to_fp16_vec_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+            sc.routed_f32, routed_out, out_elems);
+    }
 }
 
 } // namespace ernie55

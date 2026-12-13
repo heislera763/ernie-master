@@ -111,6 +111,9 @@ void mhc_post_and_pre_norm(const __half* x_global,       // [T, 4096] FP16
                            int aux_stage_idx,            // 0, 1, or 2
                            int T,
                            bool use_fp16_fn,
-                           cudaStream_t stream);
+                           cudaStream_t stream,
+                           float* scratch_mix = nullptr,
+                           float* scratch_sq = nullptr,
+                           cublasHandle_t cublas = nullptr);
 
 } // namespace ernie55

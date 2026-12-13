@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <mutex>
 #include <string>
 
 #include "model/ernie55_model.h"
@@ -35,9 +34,8 @@ private:
 
     int listen_fd_ = -1;
     std::atomic<bool> running_{false};
-    std::mutex infer_mu_;
 
-    // Cumulative metrics
+    // Cumulative metrics (lock-free; concurrent batching has ZERO serialization mutex!)
     std::atomic<uint64_t> total_requests_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_cached_tokens_{0};
@@ -47,12 +45,12 @@ private:
     std::atomic<uint64_t> total_spec_drafted_{0};
 
     void handle_client(int client_fd);
-    void handle_chat_completions(int client_fd, const std::string& body);
-    void handle_completions(int client_fd, const std::string& body);
-    void handle_models(int client_fd);
-    void handle_health(int client_fd);
-    void handle_metrics(int client_fd);
-    void handle_reset_cache(int client_fd);
+    bool handle_chat_completions(int client_fd, const std::string& body, bool keep_alive);
+    bool handle_completions(int client_fd, const std::string& body, bool keep_alive);
+    bool handle_models(int client_fd, bool keep_alive);
+    bool handle_health(int client_fd, bool keep_alive);
+    bool handle_metrics(int client_fd, bool keep_alive);
+    bool handle_reset_cache(int client_fd, bool keep_alive);
 };
 
 } // namespace ernie55

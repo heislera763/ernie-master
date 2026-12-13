@@ -2027,7 +2027,9 @@ void dual_quad_routed_f32_rmsnorm_slice(const DualQuadRuntime& rt, int rank,
                                         int T, cudaStream_t stream) {
     const auto& g = rt.gpu(rank);
     SmallPeerTable peers = make_small_peer_table(rt, rank);
-    routed_f32_dual_quad_rmsnorm_4cta_kernel<<<kSmallCommBlocks, 128, 0, stream>>>(
+    // Keep n_tok <= 2 per CTA (0 stack frame!) across T = 1..64 by scaling CTAs up to 32 (<= kMaxCollectiveBlocks=64)
+    const int nblocks = (T <= 8) ? kSmallCommBlocks : std::min(32, (T + 1) / 2);
+    routed_f32_dual_quad_rmsnorm_4cta_kernel<<<nblocks, 128, 0, stream>>>(
         routed_f32_peers, latent_norm_w, fc2_in_out, T, g.qrank, peers,
         g.comm.h_small_remote_outbox[0], g.comm.h_small_remote_outbox[1],
         g.comm.h_small_local_inbox[0], g.comm.h_small_local_inbox[1],
@@ -2058,7 +2060,9 @@ void dual_quad_ar8_p2p_fp16(const DualQuadRuntime& rt, int rank,
                             size_t count, cudaStream_t stream) {
     const auto& g = rt.gpu(rank);
     SmallPeerTable peers = make_small_peer_table(rt, rank);
-    dual_quad_ar8_p2p_fp16_kernel<<<kSmallCommBlocks, 256, 0, stream>>>(
+    const size_t bytes = count * sizeof(__half);
+    const int nblocks = (bytes <= 131072) ? kSmallCommBlocks : ((bytes <= 262144) ? 8 : 16);
+    dual_quad_ar8_p2p_fp16_kernel<<<nblocks, 256, 0, stream>>>(
         in_peers, reinterpret_cast<uint4*>(dst_out), count / 8, g.qrank, peers,
         g.comm.h_small_remote_outbox[0], g.comm.h_small_remote_outbox[1],
         g.comm.h_small_local_inbox[0], g.comm.h_small_local_inbox[1],
@@ -2071,7 +2075,9 @@ void quad_ar4_p2p_fp16(const DualQuadRuntime& rt, int rank,
                        size_t count, cudaStream_t stream) {
     const auto& g = rt.gpu(rank);
     SmallPeerTable peers = make_small_peer_table(rt, rank);
-    quad_ar4_p2p_fp16_kernel<<<kSmallCommBlocks, 256, 0, stream>>>(
+    const size_t bytes = count * sizeof(__half);
+    const int nblocks = (bytes <= 131072) ? kSmallCommBlocks : ((bytes <= 262144) ? 8 : 16);
+    quad_ar4_p2p_fp16_kernel<<<nblocks, 256, 0, stream>>>(
         in_peers, reinterpret_cast<uint4*>(dst_out), count / 8, g.qrank, peers,
         g.comm.d_blk_epoch);
 }

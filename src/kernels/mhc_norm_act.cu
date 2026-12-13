@@ -194,65 +194,6 @@ __global__ void mhc_project_rms_multi_kernel(
     }
 }
 
-// Medium-batch (9 <= T <= 64): Fused split-K FP32 projection + squared norm partials
-// Grid: (16 splits, 6 N-groups of 4, T tokens), Block: 256 threads (each handles 4 K-elems = 1024 K/split)
-__global__ void mhc_project_rms_splitk_kernel(
-    const __half* __restrict__ residual, // [T, 16384]
-    const float* __restrict__ fn,        // [24, 16384]
-    float* __restrict__ partials,        // [T, 16, 25]
-    int T) {
-    const int split = blockIdx.x; // 0..15 (each split = 1024 K elements)
-    const int grp   = blockIdx.y; // 0..5  (each grp = 4 output channels of 24)
-    const int tok   = blockIdx.z; // 0..T-1
-    if (tok >= T) return;
-
-    const int tid = threadIdx.x; // 0..255
-    const int k_base = split * 1024 + tid * 4;
-    const __half* x_ptr = residual + static_cast<size_t>(tok) * kHcFlatDim + k_base;
-
-    const __half2* xh2 = reinterpret_cast<const __half2*>(x_ptr);
-    float2 f0 = __half22float2(xh2[0]);
-    float2 f1 = __half22float2(xh2[1]);
-    float x0 = f0.x, x1 = f0.y, x2 = f1.x, x3 = f1.y;
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-    for (int n = 0; n < 4; ++n) {
-        const float4 w = *reinterpret_cast<const float4*>(
-            fn + static_cast<size_t>(grp * 4 + n) * kHcFlatDim + k_base);
-        acc[n] = w.x * x0 + w.y * x1 + w.z * x2 + w.w * x3;
-    }
-    float sq = (grp == 0) ? (x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) : 0.0f;
-
-    unsigned mask = 0xffffffffu;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-#pragma unroll
-        for (int n = 0; n < 4; ++n) acc[n] += __shfl_down_sync(mask, acc[n], off);
-        if (grp == 0) sq += __shfl_down_sync(mask, sq, off);
-    }
-
-    __shared__ float s_acc[8][5];
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    if (lane == 0) {
-#pragma unroll
-        for (int n = 0; n < 4; ++n) s_acc[warp][n] = acc[n];
-        if (grp == 0) s_acc[warp][4] = sq;
-    }
-    __syncthreads();
-    if (warp == 0 && lane < 5) {
-        if (lane < 4 || grp == 0) {
-            float sum = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) sum += s_acc[w][lane];
-            float* out = partials + (static_cast<size_t>(tok) * 16 + split) * 25;
-            if (lane < 4) out[grp * 4 + lane] = sum;
-            else out[24] = sum;
-        }
-    }
-}
-
 // Large-batch (T > 64): mean square over flattened 16384 dims
 __global__ void mhc_sq_mean_kernel(const __half* __restrict__ residual,
                                    float* __restrict__ sq_mean,
@@ -951,16 +892,8 @@ void mhc_pre_and_norm(const __half* residual,
         mhc_finalize_combine_norm_kernel<true><<<T, 256, 0, stream>>>(
             residual, scratch_part, nullptr, hc.scale, hc.base, norm_w,
             normed_out, post_out, comb_out, T);
-    } else if (T <= 64) {
-        // Exact fused FP32 split-K projection + sq norm!
-        dim3 grid(16, 6, T);
-        mhc_project_rms_splitk_kernel<<<grid, 256, 0, stream>>>(
-            residual, hc.fn, scratch_part, T);
-        mhc_finalize_combine_norm_kernel<true><<<T, 256, 0, stream>>>(
-            residual, scratch_part, nullptr, hc.scale, hc.base, norm_w,
-            normed_out, post_out, comb_out, T);
     } else {
-        // Large batch (prefill): exact sq_mean + TensorOp FP16->FP32 GEMM (matches mhc_sm70.py:240!)
+        // Batched & Prefill (T > 8): exact sq_mean + TensorOp FP16->FP32 GEMM (reads hc.fn_fp16 ONCE!)
         mhc_sq_mean_kernel<<<T, 256, 0, stream>>>(residual, scratch_sq, T);
         const float alpha = 1.0f, beta = 0.0f;
         // Row-major: scratch_mix [T, 24] = residual [T, 16384] * hc.fn_fp16^T [16384, 24]
@@ -1355,6 +1288,241 @@ __global__ void mhc_finalize_combine_norm_64splits_kernel(
     }
 }
 
+// Fused mhc_post + sq_mean + optional aux capture for batched T > 8 (zero re-read of R_new!)
+__global__ void mhc_post_and_sq_mean_kernel(
+    const __half* __restrict__ x_global,      // [T, 4096]
+    const __half* res_in,                     // [T, 4, 4096] (may alias res_out!)
+    __half* res_out,                          // [T, 4, 4096] (may alias res_in!)
+    const float* __restrict__ hc_post_prev,   // [T, 4]
+    const float* __restrict__ hc_comb_prev,   // [T, 16]
+    float* __restrict__ sq_mean_out,          // [T]
+    __half* __restrict__ aux_concat_base,     // optional [T, 12288]
+    int aux_stage_idx,
+    int T) {
+    const int tok = blockIdx.x;
+    if (tok >= T) return;
+    const int tid = threadIdx.x; // 0..255 -> 256 * 16 = 4096 cols (2 uint4 per thread!)
+
+    __shared__ float sP[4];
+    __shared__ float sC[16];
+    if (tid < 4) sP[tid] = hc_post_prev[tok * 4 + tid];
+    if (tid < 16) sC[tid] = hc_comb_prev[tok * 16 + tid];
+    __syncthreads();
+
+    const float p0 = sP[0], p1 = sP[1], p2 = sP[2], p3 = sP[3];
+    const uint4* xr  = reinterpret_cast<const uint4*>(x_global + static_cast<size_t>(tok) * kHiddenSize);
+    const uint4* ri0 = reinterpret_cast<const uint4*>(res_in  + (static_cast<size_t>(tok) * 4 + 0) * kHiddenSize);
+    const uint4* ri1 = reinterpret_cast<const uint4*>(res_in  + (static_cast<size_t>(tok) * 4 + 1) * kHiddenSize);
+    const uint4* ri2 = reinterpret_cast<const uint4*>(res_in  + (static_cast<size_t>(tok) * 4 + 2) * kHiddenSize);
+    const uint4* ri3 = reinterpret_cast<const uint4*>(res_in  + (static_cast<size_t>(tok) * 4 + 3) * kHiddenSize);
+    uint4* ro0 = reinterpret_cast<uint4*>(res_out + (static_cast<size_t>(tok) * 4 + 0) * kHiddenSize);
+    uint4* ro1 = reinterpret_cast<uint4*>(res_out + (static_cast<size_t>(tok) * 4 + 1) * kHiddenSize);
+    uint4* ro2 = reinterpret_cast<uint4*>(res_out + (static_cast<size_t>(tok) * 4 + 2) * kHiddenSize);
+    uint4* ro3 = reinterpret_cast<uint4*>(res_out + (static_cast<size_t>(tok) * 4 + 3) * kHiddenSize);
+    uint4* aux_dst = aux_concat_base
+                         ? reinterpret_cast<uint4*>(
+                               aux_concat_base + (static_cast<size_t>(tok) * kDsparkNumStages + aux_stage_idx) * kHiddenSize)
+                         : nullptr;
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        int i = tid + u * 256;
+        uint4 vx = xr[i];
+        uint4 v0 = ri0[i], v1 = ri1[i], v2 = ri2[i], v3 = ri3[i];
+        const __half2* hx = reinterpret_cast<const __half2*>(&vx);
+        const __half2* h0 = reinterpret_cast<const __half2*>(&v0);
+        const __half2* h1 = reinterpret_cast<const __half2*>(&v1);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v2);
+        const __half2* h3 = reinterpret_cast<const __half2*>(&v3);
+        uint4 o0, o1, o2, o3, oa;
+        __half2* ho0 = reinterpret_cast<__half2*>(&o0);
+        __half2* ho1 = reinterpret_cast<__half2*>(&o1);
+        __half2* ho2 = reinterpret_cast<__half2*>(&o2);
+        __half2* ho3 = reinterpret_cast<__half2*>(&o3);
+        __half2* hoa = reinterpret_cast<__half2*>(&oa);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __half22float2(hx[j]);
+            float2 f0 = __half22float2(h0[j]);
+            float2 f1 = __half22float2(h1[j]);
+            float2 f2 = __half22float2(h2[j]);
+            float2 f3 = __half22float2(h3[j]);
+            auto calc = [&](int k, float xv, float r0, float r1, float r2, float r3) -> float {
+                return fmaf(sP[k], xv, fmaf(sC[k], r0, fmaf(sC[4 + k], r1, fmaf(sC[8 + k], r2, sC[12 + k] * r3))));
+            };
+            (void)p0; (void)p1; (void)p2; (void)p3;
+            __half2 n0 = __floats2half2_rn(calc(0, fx.x, f0.x, f1.x, f2.x, f3.x), calc(0, fx.y, f0.y, f1.y, f2.y, f3.y));
+            __half2 n1 = __floats2half2_rn(calc(1, fx.x, f0.x, f1.x, f2.x, f3.x), calc(1, fx.y, f0.y, f1.y, f2.y, f3.y));
+            __half2 n2 = __floats2half2_rn(calc(2, fx.x, f0.x, f1.x, f2.x, f3.x), calc(2, fx.y, f0.y, f1.y, f2.y, f3.y));
+            __half2 n3 = __floats2half2_rn(calc(3, fx.x, f0.x, f1.x, f2.x, f3.x), calc(3, fx.y, f0.y, f1.y, f2.y, f3.y));
+            ho0[j] = n0; ho1[j] = n1; ho2[j] = n2; ho3[j] = n3;
+            float2 q0 = __half22float2(n0), q1 = __half22float2(n1);
+            float2 q2 = __half22float2(n2), q3 = __half22float2(n3);
+            sq += q0.x * q0.x + q0.y * q0.y + q1.x * q1.x + q1.y * q1.y
+                + q2.x * q2.x + q2.y * q2.y + q3.x * q3.x + q3.y * q3.y;
+            if (aux_dst != nullptr) {
+                hoa[j] = __floats2half2_rn(0.25f * (q0.x + q1.x + q2.x + q3.x),
+                                           0.25f * (q0.y + q1.y + q2.y + q3.y));
+            }
+        }
+        ro0[i] = o0; ro1[i] = o1; ro2[i] = o2; ro3[i] = o3;
+        if (aux_dst != nullptr) aux_dst[i] = oa;
+    }
+
+    unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+    __shared__ float s_w[8];
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_w[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+        if (lane == 0) sq_mean_out[tok] = v * (1.0f / static_cast<float>(kHcFlatDim));
+    }
+}
+
+// Batched 64-CTA 1-Wave Fused mhc_post + sq + <R_new, fn_next_fp16> for T = 9..64!
+// Preloads fn_next_fp16 ONCE into registers (wf[3][4] = 24 floats), loops over T in 8-tok slices:
+//   - ZERO cublasGemmEx 1-SM launch!
+//   - ZERO re-read of R_new from HBM!
+//   - fn_next_fp16 read ONCE across ALL 64 tokens across 64 SMs!
+__global__ void mhc_post_and_project_rms_64cta_batched_kernel(
+    const __half* __restrict__ x_global,      // [T, 4096]
+    const __half* res_in,                     // [T, 4, 4096]
+    __half* res_out,                          // [T, 4, 4096]
+    const float* __restrict__ hc_post_prev,   // [T, 4]
+    const float* __restrict__ hc_comb_prev,   // [T, 16]
+    const __half* __restrict__ fn_next_fp16,  // [24, 16384]
+    float* __restrict__ part64_out,           // [T, 64, 25]
+    __half* __restrict__ aux_concat_base,     // optional [T, 12288]
+    int aux_stage_idx,
+    int T) {
+    const int split_d = blockIdx.x; // 0..63 (64 cols/CTA)
+    const int d_base  = split_d * 64;
+    const int tid     = threadIdx.x; // 0..255
+    const int wid     = tid >> 5;    // 0..7 -> 3 channels/warp
+    const int lane    = tid & 31;
+    const int d_loc2  = lane * 2;
+    const int d2      = d_base + d_loc2;
+
+    // Preload this warp's 3 channels x 4 streams of fn_next_fp16 ONCE across ALL tokens!
+    float2 wf[3][4];
+#pragma unroll
+    for (int rc = 0; rc < 3; ++rc) {
+        const int ch = wid * 3 + rc;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half* fnp = fn_next_fp16 + static_cast<size_t>(ch) * kHcFlatDim + i * kHiddenSize + d2;
+            wf[rc][i] = __half22float2(__ldg(reinterpret_cast<const __half2*>(fnp)));
+        }
+    }
+
+    __shared__ __half sR[8][4][64];
+    __shared__ float  sPost[8][4];
+    __shared__ float  sComb[8][16];
+    __shared__ float  sSqWarp[8][8];
+
+    unsigned mask = 0xffffffffu;
+    for (int t_base = 0; t_base < T; t_base += 8) {
+        const int t_cnt = min(8, T - t_base);
+        if (tid < t_cnt * 4)  sPost[tid >> 2][tid & 3]  = hc_post_prev[t_base * 4 + tid];
+        if (tid < t_cnt * 16) sComb[tid >> 4][tid & 15] = hc_comb_prev[t_base * 16 + tid];
+        __syncthreads();
+
+        float my_sq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int total_td = t_cnt * 64;
+        for (int idx = tid; idx < total_td; idx += 256) {
+            const int lt = idx >> 6;
+            const int t  = t_base + lt;
+            const int d_loc = idx & 63;
+            const int d = d_base + d_loc;
+
+            float xv = __half2float(__ldg(x_global + static_cast<size_t>(t) * kHiddenSize + d));
+            const __half* r_in_row = res_in + static_cast<size_t>(t) * kHcFlatDim + d;
+            float r0 = __half2float(__ldg(r_in_row + 0 * kHiddenSize));
+            float r1 = __half2float(__ldg(r_in_row + 1 * kHiddenSize));
+            float r2 = __half2float(__ldg(r_in_row + 2 * kHiddenSize));
+            float r3 = __half2float(__ldg(r_in_row + 3 * kHiddenSize));
+
+            const float* P = sPost[lt];
+            const float* C = sComb[lt];
+            __half h0 = __float2half_rn(fmaf(P[0], xv, fmaf(C[0], r0, fmaf(C[4], r1, fmaf(C[8],  r2, C[12] * r3)))));
+            __half h1 = __float2half_rn(fmaf(P[1], xv, fmaf(C[1], r0, fmaf(C[5], r1, fmaf(C[9],  r2, C[13] * r3)))));
+            __half h2 = __float2half_rn(fmaf(P[2], xv, fmaf(C[2], r0, fmaf(C[6], r1, fmaf(C[10], r2, C[14] * r3)))));
+            __half h3 = __float2half_rn(fmaf(P[3], xv, fmaf(C[3], r0, fmaf(C[7], r1, fmaf(C[11], r2, C[15] * r3)))));
+            sR[lt][0][d_loc] = h0;
+            sR[lt][1][d_loc] = h1;
+            sR[lt][2][d_loc] = h2;
+            sR[lt][3][d_loc] = h3;
+
+            __half* r_out_row = res_out + static_cast<size_t>(t) * kHcFlatDim + d;
+            r_out_row[0 * kHiddenSize] = h0;
+            r_out_row[1 * kHiddenSize] = h1;
+            r_out_row[2 * kHiddenSize] = h2;
+            r_out_row[3 * kHiddenSize] = h3;
+
+            float f0 = __half2float(h0), f1 = __half2float(h1);
+            float f2 = __half2float(h2), f3 = __half2float(h3);
+            my_sq[lt] += f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3;
+            if (aux_concat_base != nullptr) {
+                aux_concat_base[(static_cast<size_t>(t) * kDsparkNumStages + aux_stage_idx) * kHiddenSize + d] =
+                    __float2half_rn(0.25f * (f0 + f1 + f2 + f3));
+            }
+        }
+
+#pragma unroll
+        for (int lt = 0; lt < 8; ++lt) {
+            if (lt < t_cnt) {
+                float s = my_sq[lt];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(mask, s, off);
+                if (lane == 0) sSqWarp[wid][lt] = s;
+            }
+        }
+        __syncthreads();
+
+        if (wid == 0 && lane < t_cnt) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot += sSqWarp[w][lane];
+            part64_out[(static_cast<size_t>(t_base + lane) * 64 + split_d) * 25 + 24] = tot;
+        }
+
+        float2 rf[8][4];
+#pragma unroll
+        for (int lt = 0; lt < 8; ++lt) {
+            if (lt < t_cnt) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    rf[lt][i] = __half22float2(*reinterpret_cast<const __half2*>(&sR[lt][i][d_loc2]));
+                }
+            }
+        }
+
+#pragma unroll
+        for (int rc = 0; rc < 3; ++rc) {
+            const int ch = wid * 3 + rc;
+#pragma unroll
+            for (int lt = 0; lt < 8; ++lt) {
+                if (lt < t_cnt) {
+                    float s = fmaf(wf[rc][0].x, rf[lt][0].x, fmaf(wf[rc][0].y, rf[lt][0].y,
+                              fmaf(wf[rc][1].x, rf[lt][1].x, fmaf(wf[rc][1].y, rf[lt][1].y,
+                              fmaf(wf[rc][2].x, rf[lt][2].x, fmaf(wf[rc][2].y, rf[lt][2].y,
+                              fmaf(wf[rc][3].x, rf[lt][3].x,      wf[rc][3].y * rf[lt][3].y)))))));
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(mask, s, off);
+                    if (lane == 0) {
+                        part64_out[(static_cast<size_t>(t_base + lt) * 64 + split_d) * 25 + ch] = s;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 void mhc_post_and_pre_norm(const __half* x_global,
@@ -1370,8 +1538,41 @@ void mhc_post_and_pre_norm(const __half* x_global,
                            int aux_stage_idx,
                            int T,
                            bool use_fp16_fn,
-                           cudaStream_t stream) {
+                           cudaStream_t stream,
+                           float* scratch_mix,
+                           float* scratch_sq,
+                           cublasHandle_t cublas) {
     if (T <= 0) return;
+    if (T > 24 || (T > 8 && part64_scratch == nullptr)) {
+        // Large/medium batch (T >= 32): Fused mhc_post+sq_mean + cuBLAS TensorOp GEMM (beats scalar FMA at T>=32!)
+        mhc_post_and_sq_mean_kernel<<<T, 256, 0, stream>>>(
+            x_global, res_in, res_out, hc_post, hc_comb, scratch_sq,
+            aux_concat_base, aux_stage_idx, T);
+        const float alpha = 1.0f, beta = 0.0f;
+        CHECK_CUBLAS(cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            kHcMixDim, T, kHcFlatDim,
+            &alpha,
+            hc_next.fn_fp16, CUDA_R_16F, kHcFlatDim,
+            res_out,         CUDA_R_16F, kHcFlatDim,
+            &beta,
+            scratch_mix, CUDA_R_32F, kHcMixDim,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        mhc_finalize_combine_norm_kernel<false><<<T, 256, 0, stream>>>(
+            res_out, scratch_mix, scratch_sq, hc_next.scale, hc_next.base, norm_w_next,
+            x_norm_out, hc_post, hc_comb, T);
+        return;
+    }
+    if (T > 8) {
+        // Batched decode (T = 9..64): 64-CTA 1-pass kernel (reads fn_fp16 ONCE, zero R_new re-read!)
+        mhc_post_and_project_rms_64cta_batched_kernel<<<64, 256, 0, stream>>>(
+            x_global, res_in, res_out, hc_post, hc_comb, hc_next.fn_fp16,
+            part64_scratch, aux_concat_base, aux_stage_idx, T);
+        mhc_finalize_combine_norm_64splits_kernel<<<T, 256, 0, stream>>>(
+            res_out, part64_scratch, hc_next.scale, hc_next.base, norm_w_next,
+            x_norm_out, hc_post, hc_comb, T);
+        return;
+    }
     if (T == 1) {
         if (use_fp16_fn) {
             mhc_post_and_project_rms_64cta_kernel<1, true><<<64, 256, 0, stream>>>(

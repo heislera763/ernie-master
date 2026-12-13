@@ -17,6 +17,14 @@ struct MlaLayerKvCache {
     __half* idx_k_cache = nullptr; // [max_context, 128] FP16 (Hadamard-rotated, NeoX-RoPE'd index K)
 };
 
+// Multi-slot 128-token Paged MLA + DSA KV view (passed by value!)
+struct MlaPagedKv {
+    __half*        kv_pool    = nullptr; // [num_pages * 128, 576] FP16
+    __half*        idx_k_pool = nullptr; // [num_pages * 128, 128] FP16
+    const int32_t* page_table = nullptr; // [max_slots, pt_stride] int32
+    int            pt_stride  = 0;
+};
+
 // Scratch workspace for MLA + DSA attention (allocated once from static GpuArena)
 struct MlaScratch {
     // Split-K decode partials (max T = 16, splits = 16, H = 8, D = 512)
@@ -92,5 +100,36 @@ void mla_sparse_attention_forward(const __half* q_all,
                                   MlaScratch& sc,
                                   int T,
                                   cudaStream_t stream);
+
+// ============================================================================
+// Multi-Slot Paged MLA + DSA Kernels (arbitrary per-token d_slot_ids[T] + d_positions[T]!)
+// ============================================================================
+void mla_prepare_q_kv_store_paged(const __half* fused_qkv_a,
+                                  const __half* q_a_norm_w,
+                                  const __half* kv_a_norm_w,
+                                  const float* rope_mla_cs,
+                                  const int32_t* d_slot_ids,
+                                  const int32_t* d_positions,
+                                  __half* q_a_normed,
+                                  const MlaPagedKv& kv,
+                                  int T,
+                                  cudaStream_t stream);
+
+// Paged DSA Indexer: emits PHYSICAL token indices ((phys_page << 7) | (idx & 127)) directly into sc.sel_ids!
+// Because sc.sel_ids holds physical token indices, mla_sparse_attention_forward works directly on kv.kv_pool!
+void dsa_indexer_forward_paged(DualQuadRuntime& rt, int rank,
+                               const __half* x,
+                               const __half* q_a_normed,
+                               const MlaAttnWeights& w,
+                               const float* rope_idx_cs,
+                               const int32_t* d_slot_ids,
+                               const int32_t* d_positions,
+                               const MlaPagedKv& kv,
+                               MlaScratch& sc,
+                               int T,
+                               int max_pos_host, // negative => CUDA Graph batched decode mode
+                               int mb_slot,
+                               cublasHandle_t cublas,
+                               cudaStream_t stream);
 
 } // namespace ernie55

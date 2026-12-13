@@ -18,7 +18,7 @@
 namespace ernie55 {
 
 // Max message sizes for collective staging buffers
-constexpr size_t kSmallCollectiveMaxBytes = 512 * 1024;           // 512 KB (single-launch fused)
+constexpr size_t kSmallCollectiveMaxBytes = 1024 * 1024;          // 1 MB (single-launch fused up to B=64!)
 constexpr size_t kLargeCollectiveMaxBytes = 32 * 1024 * 1024;     // 32 MB (2-shot NVLink + CE-DMA)
 constexpr size_t kLargeSliceMaxBytes      = kLargeCollectiveMaxBytes / kQuadSize; // 8 MB per pair
 constexpr int    kMaxCollectiveBlocks     = 64;                   // max CTAs per collective kernel

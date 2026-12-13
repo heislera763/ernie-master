@@ -103,12 +103,24 @@ constexpr int kThinkEndTokenId = 20;
 constexpr int kToolCallStartTokenId = 17;
 constexpr int kToolCallEndTokenId = 18;
 
-// Default context / workspace sizing
-constexpr int kDefaultMaxContext = 262144;
-constexpr int kHcaSwaRingSlots = 2048;   // 2K ring per HCA layer (allows fast local rewind)
-constexpr int kHcaCompRingSlots = 256;   // 2x128 ring (zero speculative verify collision!)
-constexpr int kDraftSwaRingSlots = 256;  // 256-slot ring for 3 DSpark stages
-constexpr int kPrefillMicrobatch = 1024; // 2x1024 ping-pong = 2048 chunk
+// Lab-recommended ERNIE 5.5 Flash sampling defaults (generation_config.json)
+// Greedy temperature=0 is explicitly banned across serve, bench, and parity!
+constexpr float kLabDefaultTemperature = 1.0f;
+constexpr float kLabDefaultTopP        = 0.95f;
+constexpr float kMinAllowedTemperature = 0.01f;
+
+// Default context, paged KV pool, & multi-user batching workspace sizing
+constexpr int kDefaultMaxContext      = 524288; // Native 512K single-user + pooled multi-user KV
+constexpr int kPageSize               = 128;    // Exact 1:1 match with HCA kCompressRatio = 128!
+constexpr int kMaxActiveSlots         = 64;     // Up to 64 concurrent in-flight sequences
+constexpr int kMaxDecodeBatch         = 64;     // Batched decode up to B = 64 (CUDA-graphed!)
+constexpr int kDsparkMaxSlots         = 8;      // DSpark draft ring slots (slots 0..7)
+constexpr int kMaxPrefixSnapshots     = 32;     // Cached 128-tok HCA+Draft SWA prefix snapshots
+constexpr int kHcaSwaRingSlots        = 2048;   // Legacy single-slot ring size (unit tests)
+constexpr int kSlotHcaSwaRingSlots    = 256;    // Compact per-slot HCA SWA ring (>= 128 + 8)
+constexpr int kHcaCompRingSlots       = 256;    // 2x128 ring (zero speculative verify collision!)
+constexpr int kDraftSwaRingSlots      = 256;    // 256-slot ring for 3 DSpark stages
+constexpr int kPrefillMicrobatch      = 1024;   // 2x1024 ping-pong = 2048 chunk
 
 constexpr bool is_mla_layer(int layer_id) {
     return layer_id == 7 || layer_id == 14 || layer_id == 21 ||

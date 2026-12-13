@@ -425,6 +425,96 @@ __global__ void lm_head_packed_hmma_kernel(
     }
 }
 
+template <int M_TILES, int WARPS_K>
+__global__ void lm_head_packed_hmma_batched_kernel(
+    const __half* __restrict__ X,        // [M, K]
+    const __half* __restrict__ W_packed, // [N/8, K/8, 8, 8]
+    const float* __restrict__ mm_ranges, // [4] or nullptr
+    const float* __restrict__ mm_ts,     // [4] or nullptr
+    __half* __restrict__ out_fp16,
+    float* __restrict__ out_fp32,
+    int M, int N, int K) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;            // 0..WARPS_K-1
+    const int lane = tid & 31;
+    const int grp = (lane >> 2) & 3;     // 0..3 -> 32 N-rows per CTA!
+    const int r8 = (lane & 3) + ((lane >> 4) * 4); // 0..7
+    const int n_base = blockIdx.x * 32 + grp * 8;
+    const int m_block = blockIdx.y * (M_TILES * 8);
+    if (n_base >= N || m_block >= M) return;
+
+    float d[M_TILES][8];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d[mt][i] = 0.0f;
+    }
+
+    const int k_blocks = K >> 3;
+    const uint4* W_row = reinterpret_cast<const uint4*>(
+        W_packed + (static_cast<size_t>(n_base >> 3) * k_blocks) * 64 + r8 * 8);
+
+    const uint4* X_rows[M_TILES];
+    bool valid_m[M_TILES];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        int m_row = m_block + mt * 8 + r8;
+        valid_m[mt] = (m_row < M);
+        X_rows[mt] = reinterpret_cast<const uint4*>(X + static_cast<size_t>(valid_m[mt] ? m_row : 0) * K);
+    }
+
+    for (int kb = wid; kb < k_blocks; kb += WARPS_K) {
+        uint4 wv = __ldg(W_row + static_cast<size_t>(kb) * 8);
+#pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            uint4 xv = valid_m[mt] ? __ldg(X_rows[mt] + kb) : make_uint4(0, 0, 0, 0);
+            hmma_m8n8k4(d[mt][0], d[mt][1], d[mt][2], d[mt][3],
+                        d[mt][4], d[mt][5], d[mt][6], d[mt][7],
+                        wv.x, wv.y, xv.x, xv.y);
+            hmma_m8n8k4(d[mt][0], d[mt][1], d[mt][2], d[mt][3],
+                        d[mt][4], d[mt][5], d[mt][6], d[mt][7],
+                        wv.z, wv.w, xv.z, xv.w);
+        }
+    }
+
+    __shared__ float smem[WARPS_K][32][8];
+    const int p = lane & 1;
+    const int q = (lane >> 1) & 1;
+    const int h = (lane >> 4) & 1;
+    const int n0 = n_base + p + 4 * h;
+    const int n1 = n0 + 2;
+    const int m_off[8] = {q * 2, q * 2 + 1, q * 2, q * 2 + 1,
+                          q * 2 + 4, q * 2 + 5, q * 2 + 4, q * 2 + 5};
+    const int n_idx[8] = {n0, n0, n1, n1, n0, n0, n1, n1};
+
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int m_base_t = m_block + mt * 8;
+        if (m_base_t >= M) break;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) smem[wid][lane][i] = d[mt][i];
+        __syncthreads();
+        if (wid == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int m_out = m_base_t + m_off[i];
+                if (m_out < M && n_idx[i] < N) {
+                    float acc = smem[0][lane][i];
+#pragma unroll
+                    for (int w = 1; w < WARPS_K; ++w) acc += smem[w][lane][i];
+                    if (mm_ranges != nullptr) {
+                        acc = multimax_elem(acc, mm_ranges, mm_ts);
+                    }
+                    size_t off = static_cast<size_t>(m_out) * N + n_idx[i];
+                    if (out_fp16) out_fp16[off] = __float2half_rn(acc);
+                    if (out_fp32) out_fp32[off] = acc;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // ============================================================================
 // 3. Fused DSpark Markov Refine Step: step_logits[n] = base[n] + dot(w2[n], emb)
 //    1 warp per output row -> 32 threads x 8 FP16 = 256 (exact kDsparkMarkovRank!)
@@ -631,9 +721,19 @@ void lm_head_packed_fp16(const __half* X,
                          cudaStream_t stream) {
     if (M <= 0) return;
     constexpr int kWarpsK = 4;
-    int blocks = (N + 31) / 32;
-    lm_head_packed_hmma_kernel<kWarpsK><<<blocks, kWarpsK * 32, 0, stream>>>(
-        X, W_packed, mm_ranges, mm_ts, out_fp16, out_fp32, M, N, K);
+    int blocks_x = (N + 31) / 32;
+    if (M <= 8) {
+        lm_head_packed_hmma_kernel<kWarpsK><<<blocks_x, kWarpsK * 32, 0, stream>>>(
+            X, W_packed, mm_ranges, mm_ts, out_fp16, out_fp32, M, N, K);
+    } else if (M <= 16) {
+        dim3 grid(blocks_x, 1);
+        lm_head_packed_hmma_batched_kernel<2, kWarpsK><<<grid, kWarpsK * 32, 0, stream>>>(
+            X, W_packed, mm_ranges, mm_ts, out_fp16, out_fp32, M, N, K);
+    } else {
+        dim3 grid(blocks_x, (M + 31) / 32);
+        lm_head_packed_hmma_batched_kernel<4, kWarpsK><<<grid, kWarpsK * 32, 0, stream>>>(
+            X, W_packed, mm_ranges, mm_ts, out_fp16, out_fp32, M, N, K);
+    }
 }
 
 void markov_add_bias_fp32(const __half* base_logits,
