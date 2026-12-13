@@ -109,7 +109,7 @@ struct DecoderLayerWeights {
 };
 
 struct DsparkDraftWeights {
-    __half* main_proj = nullptr;      // [4096, 12288] FP16
+    __half* main_proj = nullptr;      // [1024, 12288] FP16 (Quad-TP4 row-sharded: 24 MB/GPU vs 96 MB!)
     __half* main_norm = nullptr;      // [4096] FP16
     DecoderLayerWeights stages[kDsparkNumStages];
     HcHeadWeights hc_head;

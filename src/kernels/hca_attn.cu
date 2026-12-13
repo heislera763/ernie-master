@@ -88,9 +88,11 @@ __global__ void fused_kv_norm_rope_store_hca_kernel(
     const float* __restrict__ rope_hca_cs,
     const int32_t* __restrict__ d_positions,
     __half* __restrict__ dst,
-    int T, int kv_in_stride, int ring_mask) {
+    int T, int kv_in_stride, int ring_mask,
+    const int32_t* __restrict__ d_accepted_ptr) {
     const int t = blockIdx.x;
     if (t >= T) return;
+    if (d_accepted_ptr != nullptr && t > d_accepted_ptr[0]) return;
     const int tid = threadIdx.x; // 0..255 -> 2 elements/thread = 512 exact!
 
     const __half* src = kv_in + static_cast<size_t>(t) * kv_in_stride;
@@ -913,10 +915,11 @@ void fused_kv_norm_rope_store_hca(const __half* kv_in,
                                   const int32_t* d_positions,
                                   __half* dst,
                                   int T, int kv_in_stride, int ring_mask,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  const int32_t* d_accepted_ptr) {
     if (T <= 0) return;
     fused_kv_norm_rope_store_hca_kernel<<<T, 256, 0, stream>>>(
-        kv_in, kv_norm_w, rope_hca_cs, d_positions, dst, T, kv_in_stride, ring_mask);
+        kv_in, kv_norm_w, rope_hca_cs, d_positions, dst, T, kv_in_stride, ring_mask, d_accepted_ptr);
 }
 
 void inv_rope_hca_inplace(__half* o,
@@ -968,6 +971,16 @@ void hca_c128_compress_and_store(const float* kv_score,
         d_positions + tail_off,
         kv_cache.comp_ring,
         tail_n);
+}
+
+void hca_c128_write_ring_only(const float* kv_score,
+                              const int32_t* d_positions,
+                              HcaLayerKvCache& kv_cache,
+                              int T,
+                              cudaStream_t stream) {
+    if (T <= 0) return;
+    hca_comp_write_ring_kernel<<<T, 256, 0, stream>>>(
+        kv_score, d_positions, kv_cache.comp_ring, T);
 }
 
 void hca_attention_forward(const __half* q,

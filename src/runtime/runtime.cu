@@ -166,6 +166,7 @@ void DualQuadRuntime::init(size_t scratch_arena_bytes_per_gpu) {
             }
         }
         CHECK_CUDA(cudaEventCreateWithFlags(&g.ev_alt_done, cudaEventDisableTiming));
+        CHECK_CUDA(cudaEventCreateWithFlags(&g.ev_alt_start, cudaEventDisableTiming));
 
         // Device collective staging buffers
         for (int s = 0; s < kNumPingPongSlots; ++s) {
@@ -290,6 +291,7 @@ void DualQuadRuntime::destroy() {
         cudaFree(g.comm.d_rs_epoch);
         cudaFree(g.comm.d_tiny_epoch);
         cudaEventDestroy(g.ev_alt_done);
+        cudaEventDestroy(g.ev_alt_start);
         if (g.cublas) cublasDestroy(g.cublas);
         if (g.cublas_alt) cublasDestroy(g.cublas_alt);
         if (g.compute_stream) cudaStreamDestroy(g.compute_stream);

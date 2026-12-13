@@ -192,6 +192,142 @@ __global__ void rowmajor_kquad_hmma_kernel(
     }
 }
 
+template <int WARPS_K>
+__global__ void rowmajor_kquad_hmma_gated_kernel(
+    const __half* __restrict__ X,
+    const __half* __restrict__ W,
+    const __half* __restrict__ gate,
+    __half* __restrict__ Y,
+    int M, int N, int K, int gate_row_stride) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = (lane >> 2) & 3;
+    const int r8 = (lane & 3) + ((lane >> 4) * 4);
+    const int n_base = blockIdx.x * 8;
+    const int n_row = n_base + r8;
+    if (n_base >= N) return;
+
+    const int K_v = K >> 3;
+    const bool valid_m = (r8 < M);
+    const bool valid_n = (n_row < N);
+    const uint4* X_ptr = reinterpret_cast<const uint4*>(X + static_cast<size_t>(valid_m ? r8 : 0) * K);
+    const uint4* W_ptr = reinterpret_cast<const uint4*>(W + static_cast<size_t>(valid_n ? n_row : 0) * K);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+
+    int kv = wid * 4 + grp;
+    const int step = WARPS_K * 4;
+    for (; kv + step < K_v; kv += step * 2) {
+        uint4 w0 = valid_n ? __ldg(W_ptr + kv) : make_uint4(0, 0, 0, 0);
+        uint4 x0 = valid_m ? __ldg(X_ptr + kv) : make_uint4(0, 0, 0, 0);
+        uint4 w1 = valid_n ? __ldg(W_ptr + kv + step) : make_uint4(0, 0, 0, 0);
+        uint4 x1 = valid_m ? __ldg(X_ptr + kv + step) : make_uint4(0, 0, 0, 0);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, w0.x, w0.y, x0.x, x0.y);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, w0.z, w0.w, x0.z, x0.w);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, w1.x, w1.y, x1.x, x1.y);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, w1.z, w1.w, x1.z, x1.w);
+    }
+    if (kv < K_v) {
+        uint4 w0 = valid_n ? __ldg(W_ptr + kv) : make_uint4(0, 0, 0, 0);
+        uint4 x0 = valid_m ? __ldg(X_ptr + kv) : make_uint4(0, 0, 0, 0);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, w0.x, w0.y, x0.x, x0.y);
+        hmma_m8n8k4(d0, d1, d2, d3, d4, d5, d6, d7, w0.z, w0.w, x0.z, x0.w);
+    }
+
+    unsigned mask = 0xffffffffu;
+    float d[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        d[i] += __shfl_xor_sync(mask, d[i], 4);
+        d[i] += __shfl_xor_sync(mask, d[i], 8);
+    }
+
+    __shared__ float smem[WARPS_K][8][8];
+    if (grp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) smem[wid][r8][i] = d[i];
+    }
+    __syncthreads();
+
+    if (wid == 0 && grp == 0) {
+        const int p = lane & 1;
+        const int q = (lane >> 1) & 1;
+        const int h = (lane >> 4) & 1;
+        const int n0 = n_base + p + 4 * h;
+        const int n1 = n0 + 2;
+        const int m_idx[8] = {q * 2, q * 2 + 1, q * 2, q * 2 + 1,
+                              q * 2 + 4, q * 2 + 5, q * 2 + 4, q * 2 + 5};
+        const int n_idx[8] = {n0, n0, n1, n1, n0, n0, n1, n1};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (m_idx[i] < M && n_idx[i] < N) {
+                float acc = smem[0][r8][i];
+#pragma unroll
+                for (int w = 1; w < WARPS_K; ++w) acc += smem[w][r8][i];
+                // Match exact FP16 intermediate & round_sigmoid=true!
+                float xv = __half2float(__float2half_rn(acc));
+                float gv = __half2float(gate[static_cast<size_t>(m_idx[i]) * gate_row_stride + n_idx[i]]);
+                float sig = __half2float(__float2half_rn(__fdividef(1.0f, 1.0f + __expf(-gv))));
+                Y[static_cast<size_t>(m_idx[i]) * N + n_idx[i]] = __float2half_rn(xv * sig);
+            }
+        }
+    }
+}
+
+__global__ void rowmajor_m1_gated_fp16_kernel(
+    const __half* __restrict__ X,
+    const __half* __restrict__ W,
+    const __half* __restrict__ gate,
+    __half* __restrict__ Y,
+    int N, int K) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * (blockDim.x >> 5) + warp_in_blk;
+    if (n >= N) return;
+
+    const int K_vecs = K >> 3;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W + static_cast<size_t>(n) * K);
+    const uint4* x_row = reinterpret_cast<const uint4*>(X);
+    float acc = 0.0f;
+    for (int kv = lane; kv < K_vecs; kv += 32) {
+        uint4 wv = __ldg(w_row + kv);
+        uint4 xv = __ldg(x_row + kv);
+        const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+        const __half2* xh = reinterpret_cast<const __half2*>(&xv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __half22float2(wh[j]);
+            float2 xf = __half22float2(xh[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        }
+    }
+    unsigned mask = 0xffffffffu;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(mask, acc, off);
+    if (lane == 0) {
+        float xv = __half2float(__float2half_rn(acc));
+        float gv = __half2float(gate[n]);
+        float sig = __half2float(__float2half_rn(__fdividef(1.0f, 1.0f + __expf(-gv))));
+        Y[n] = __float2half_rn(xv * sig);
+    }
+}
+
+__global__ void fallback_sigmoid_mul_inplace_kernel(__half* __restrict__ y,
+                                                    const __half* __restrict__ gate,
+                                                    int rows, int D, int gate_row_stride) {
+    size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+    size_t total = static_cast<size_t>(rows) * D;
+    if (idx >= total) return;
+    int r = static_cast<int>(idx / D);
+    int c = static_cast<int>(idx % D);
+    float xv = __half2float(y[idx]);
+    float gv = __half2float(gate[static_cast<size_t>(r) * gate_row_stride + c]);
+    float sig = __half2float(__float2half_rn(1.0f / (1.0f + expf(-gv))));
+    y[idx] = __float2half_rn(xv * sig);
+}
+
 // ============================================================================
 // 2. Volta Packed HMMA.884 FP16 GEMM for lm_head [N/8, K/8, 8, 8] (M = 1..8)
 //    + Fused exact ERNIE 5.5 multimax epilogue! Hits ~985-999 GB/s!
@@ -430,6 +566,31 @@ void linear_fp16_out_fp16(const __half* X, const __half* W, __half* Y,
         &beta,
         Y, CUDA_R_16F, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+void linear_fp16_gated_out_fp16(const __half* X, const __half* W,
+                                const __half* gate, __half* Y,
+                                int M, int N, int K, int gate_row_stride,
+                                cublasHandle_t cublas, cudaStream_t stream) {
+    if (M <= 0 || N <= 0) return;
+    if (M == 1 && (K & 7) == 0) {
+        constexpr int kWarpsPerBlk = 4;
+        int blocks = (N + kWarpsPerBlk - 1) / kWarpsPerBlk;
+        rowmajor_m1_gated_fp16_kernel<<<blocks, kWarpsPerBlk * 32, 0, stream>>>(X, W, gate, Y, N, K);
+        return;
+    }
+    if (M <= 8 && (K & 31) == 0) {
+        int blocks = (N + 7) / 8;
+        if (K >= 2048) {
+            rowmajor_kquad_hmma_gated_kernel<8><<<blocks, 256, 0, stream>>>(X, W, gate, Y, M, N, K, gate_row_stride);
+        } else {
+            rowmajor_kquad_hmma_gated_kernel<4><<<blocks, 128, 0, stream>>>(X, W, gate, Y, M, N, K, gate_row_stride);
+        }
+        return;
+    }
+    linear_fp16_out_fp16(X, W, Y, M, N, K, cublas, stream, false);
+    size_t total = static_cast<size_t>(M) * N;
+    fallback_sigmoid_mul_inplace_kernel<<<(total + 255) / 256, 256, 0, stream>>>(Y, gate, M, N, gate_row_stride);
 }
 
 void linear_fp16_out_fp32(const __half* X, const __half* W, float* Y,

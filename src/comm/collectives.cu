@@ -1584,4 +1584,496 @@ void dual_quad_allgather_bytes(DualQuadRuntime& rt, int rank,
     rt.host_barrier(); // ensures peer recorded ev_h2d_chunk before next call on this slot
 }
 
+// ============================================================================
+// Research-Prototype Fused Representation & Topology Collectives
+// ============================================================================
+namespace {
+
+// Pillar 4 (Decode): 4-CTA Vectorized (float4) Direct-P2P routed_f32 Dual-Quad Reduce (exact FP32!)
+// + 32-Byte Scalar sum_sq Quad AR4 + Local-Quarter RMSNorm -> fc2_in [T, 512] FP16!
+__global__ void routed_f32_dual_quad_rmsnorm_4cta_kernel(
+    P2pQuadPtrs routed_f32_peers,       // [T, 2048] FP32 per quad peer
+    const __half* __restrict__ norm_w,  // [2048] FP16
+    __half* __restrict__ fc2_in_out,    // [T, 512] FP16
+    int T,
+    int qrank,
+    SmallPeerTable peers,
+    void* h_remote_outbox0, void* h_remote_outbox1,
+    void* h_local_inbox0,   void* h_local_inbox1,
+    uint32_t* __restrict__ h_remote_flag,
+    const uint32_t* __restrict__ h_local_flag,
+    uint32_t* __restrict__ blk_epoch,
+    uint32_t* __restrict__ xquad_epoch) {
+    const int bid = blockIdx.x;  // 0..3
+    const int tid = threadIdx.x; // 0..127 -> 1 float4 (4 floats) * 128 = 512 floats = 1 quarter EXACT!
+    const int nblocks = gridDim.x;
+
+    __shared__ uint32_t s_tgt, s_xqt;
+    if (tid == 0) {
+        uint32_t tg = blk_epoch[bid] + 1u;
+        s_tgt = tg;
+        s_xqt = xquad_epoch[bid] + 1u;
+        __threadfence_system();
+        st_release_sys(peers.flag0[qrank] + bid, tg);
+    }
+    __syncthreads();
+    const uint32_t target = s_tgt;
+    const uint32_t xq_target = s_xqt;
+    const int slot = static_cast<int>(target & 1u);
+    const int xq_slot = static_cast<int>(xq_target & 1u);
+
+    if (tid < kQuadSize && tid != qrank) {
+        const uint32_t* pf = peers.flag0[tid] + bid;
+        while (!epoch_reached(ld_acquire_sys(pf), target)) {}
+    }
+    __syncthreads();
+
+    const int t_beg = (T * bid) / nblocks;
+    const int t_end = (T * (bid + 1)) / nblocks;
+    const int n_tok = t_end - t_beg; // <= 2 for T <= 8!
+
+    float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4* r_out = reinterpret_cast<float4*>(xq_slot == 0 ? h_remote_outbox0 : h_remote_outbox1);
+
+    // Phase 1+2: Direct P2P float4 sum of my 512-elem quarter in EXACT FP32 -> POSTED PCIe float4 write! (0 stack!)
+    const int q_f4_off = qrank * 128 + tid;
+    if (n_tok >= 1) {
+        const int t = t_beg;
+        const size_t off = static_cast<size_t>(t) * 512 + q_f4_off;
+        float4 a0 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[0]) + off);
+        float4 a1 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[1]) + off);
+        float4 a2 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[2]) + off);
+        float4 a3 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[3]) + off);
+        v0 = make_float4((a0.x + a1.x) + (a2.x + a3.x),
+                         (a0.y + a1.y) + (a2.y + a3.y),
+                         (a0.z + a1.z) + (a2.z + a3.z),
+                         (a0.w + a1.w) + (a2.w + a3.w));
+        r_out[static_cast<size_t>(t) * 128 + tid] = v0;
+    }
+    if (n_tok >= 2) {
+        const int t = t_beg + 1;
+        const size_t off = static_cast<size_t>(t) * 512 + q_f4_off;
+        float4 a0 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[0]) + off);
+        float4 a1 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[1]) + off);
+        float4 a2 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[2]) + off);
+        float4 a3 = __ldg(reinterpret_cast<const float4*>(routed_f32_peers.ptr[3]) + off);
+        v1 = make_float4((a0.x + a1.x) + (a2.x + a3.x),
+                         (a0.y + a1.y) + (a2.y + a3.y),
+                         (a0.z + a1.z) + (a2.z + a3.z),
+                         (a0.w + a1.w) + (a2.w + a3.w));
+        r_out[static_cast<size_t>(t) * 128 + tid] = v1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        st_release_sys(h_remote_flag + bid, xq_target);
+        while (!epoch_reached(ld_acquire_sys(h_local_flag + bid), xq_target)) {}
+    }
+    __syncthreads();
+
+    // Phase 3: Add cross-quad FP32 inbox + reduce 1 scalar sum_sq per token across 128 threads (4 warps)
+    const float4* l_in = reinterpret_cast<const float4*>(xq_slot == 0 ? h_local_inbox0 : h_local_inbox1);
+    __shared__ float s_w[2][4];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    unsigned mask = 0xffffffffu;
+
+    if (n_tok >= 1) {
+        float4 pi = l_in[static_cast<size_t>(t_beg) * 128 + tid];
+        v0.x += pi.x; v0.y += pi.y; v0.z += pi.z; v0.w += pi.w;
+        float sq = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+        if (lane == 0) s_w[0][warp] = sq;
+    }
+    if (n_tok >= 2) {
+        float4 pi = l_in[static_cast<size_t>(t_beg + 1) * 128 + tid];
+        v1.x += pi.x; v1.y += pi.y; v1.z += pi.z; v1.w += pi.w;
+        float sq = v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+        if (lane == 0) s_w[1][warp] = sq;
+    }
+    __syncthreads();
+
+    // Phase 4: Exchange ONLY n_tok floats (<= 8 bytes/CTA, 32 bytes total!) across Quad (1,024x less than AG4!)
+    __shared__ float s_inv_rms[2];
+    if (warp == 0) {
+        if (lane < n_tok) {
+            float sq_tot = s_w[lane][0] + s_w[lane][1] + s_w[lane][2] + s_w[lane][3];
+            reinterpret_cast<float*>(peers.stage1[slot][qrank])[t_beg + lane] = sq_tot;
+        }
+        __syncwarp();
+        if (lane == 0) {
+            __threadfence_system();
+            st_release_sys(peers.flag1[qrank] + bid, target);
+        }
+        if (lane < kQuadSize && lane != qrank) {
+            const uint32_t* pf = peers.flag1[lane] + bid;
+            while (!epoch_reached(ld_acquire_sys(pf), target)) {}
+        }
+        __syncwarp();
+        if (lane < n_tok) {
+            int t = t_beg + lane;
+            float tot = reinterpret_cast<const float*>(peers.stage1[slot][0])[t]
+                      + reinterpret_cast<const float*>(peers.stage1[slot][1])[t]
+                      + reinterpret_cast<const float*>(peers.stage1[slot][2])[t]
+                      + reinterpret_cast<const float*>(peers.stage1[slot][3])[t];
+            s_inv_rms[lane] = rsqrtf(tot * (1.0f / static_cast<float>(kMoeLatentSize)) + kRmsNormEps);
+        }
+    }
+    __syncthreads();
+
+    // Load my 4 norm weights ONCE & write normalized fc2_in [T, 512] FP16 (uint2 = 4 FP16 coalesced!)
+    const uint2 nw_u = __ldg(reinterpret_cast<const uint2*>(norm_w + qrank * 512) + tid);
+    const __half2* nwh = reinterpret_cast<const __half2*>(&nw_u);
+    float2 nw0 = __half22float2(nwh[0]);
+    float2 nw1 = __half22float2(nwh[1]);
+
+    if (n_tok >= 1) {
+        const float ir = s_inv_rms[0];
+        uint2 out_u;
+        __half2* oh = reinterpret_cast<__half2*>(&out_u);
+        oh[0] = __floats2half2_rn(v0.x * ir * nw0.x, v0.y * ir * nw0.y);
+        oh[1] = __floats2half2_rn(v0.z * ir * nw1.x, v0.w * ir * nw1.y);
+        reinterpret_cast<uint2*>(fc2_in_out + static_cast<size_t>(t_beg) * 512)[tid] = out_u;
+    }
+    if (n_tok >= 2) {
+        const float ir = s_inv_rms[1];
+        uint2 out_u;
+        __half2* oh = reinterpret_cast<__half2*>(&out_u);
+        oh[0] = __floats2half2_rn(v1.x * ir * nw0.x, v1.y * ir * nw0.y);
+        oh[1] = __floats2half2_rn(v1.z * ir * nw1.x, v1.w * ir * nw1.y);
+        reinterpret_cast<uint2*>(fc2_in_out + static_cast<size_t>(t_beg + 1) * 512)[tid] = out_u;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        blk_epoch[bid] = target;
+        xquad_epoch[bid] = xq_target;
+    }
+}
+
+// Pillar 4 (Prefill): In-place Add + Full-Row RMSNorm on rank's [rows_per_q, 2048] slice,
+// followed by 4x-smaller column-quarter NVLink2 pull directly into fc2_in [T, 512]!
+__global__ void quad_large_add_rmsnorm_2048_kernel(
+    __half* __restrict__ local_rows,       // [rows_per_q, 2048] (in-place!)
+    const __half* __restrict__ peer_rows,  // [rows_per_q, 2048]
+    const __half* __restrict__ norm_w,     // [2048]
+    int rows_per_q) {
+    const int r = blockIdx.x;
+    if (r >= rows_per_q) return;
+    const int tid = threadIdx.x; // 0..255 -> 1 uint4 (8 FP16) * 256 = 2048 EXACT!
+    uint4* lptr = reinterpret_cast<uint4*>(local_rows + static_cast<size_t>(r) * 2048);
+    const uint4* pptr = reinterpret_cast<const uint4*>(peer_rows + static_cast<size_t>(r) * 2048);
+    const uint4* wptr = reinterpret_cast<const uint4*>(norm_w);
+
+    uint4 lv = lptr[tid];
+    uint4 pv = pptr[tid];
+    const __half2* lh = reinterpret_cast<const __half2*>(&lv);
+    const __half2* ph = reinterpret_cast<const __half2*>(&pv);
+    float2 sum_f[4];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __half22float2(lh[j]);
+        float2 b = __half22float2(ph[j]);
+        // Match FP16 merge + exact RMSNorm
+        __half2 m = __floats2half2_rn(a.x + b.x, a.y + b.y);
+        float2 f = __half22float2(m);
+        sum_f[j] = f;
+        sq += f.x * f.x + f.y * f.y;
+    }
+    unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(mask, sq, off);
+    __shared__ float s_w[8];
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_w[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+        if (lane == 0) s_w[0] = rsqrtf(v * (1.0f / 2048.0f) + kRmsNormEps);
+    }
+    __syncthreads();
+    const float ir = s_w[0];
+    uint4 wv = __ldg(wptr + tid);
+    const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+    uint4 ov;
+    __half2* oh = reinterpret_cast<__half2*>(&ov);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 wf = __half22float2(wh[j]);
+        oh[j] = __floats2half2_rn(sum_f[j].x * ir * wf.x, sum_f[j].y * ir * wf.y);
+    }
+    lptr[tid] = ov;
+}
+
+__global__ void quad_large_pull_quarter_512_kernel(
+    __half* __restrict__ fc2_in_out, // [T, 512]
+    int rows_per_q,
+    int qrank,
+    QuadPeerTable peers,
+    uint32_t* __restrict__ blk_epoch) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nblocks = gridDim.x;
+    const int nthreads = blockDim.x;
+
+    __shared__ uint32_t s_tgt;
+    if (tid == 0) {
+        uint32_t tg = blk_epoch[bid] + 1u;
+        s_tgt = tg;
+        __threadfence_system();
+        st_release_sys(peers.large_flag[qrank] + bid, tg);
+    }
+    __syncthreads();
+    const uint32_t target = s_tgt;
+    if (tid < kQuadSize && tid != qrank) {
+        const uint32_t* pf = peers.large_flag[tid] + bid;
+        while (!epoch_reached(ld_acquire_sys(pf), target)) {}
+    }
+    __syncthreads();
+
+    // Each peer p holds rows [p*rows_per_q .. (p+1)*rows_per_q - 1], 2048 cols (256 uint4s/row).
+    // Pull ONLY my 512-col quarter (64 uint4s starting at qrank*64)! (4x less NVLink2 traffic!)
+    const size_t total_vecs = static_cast<size_t>(rows_per_q) * 64;
+    const size_t start = (total_vecs * bid) / nblocks;
+    const size_t end   = (total_vecs * (bid + 1)) / nblocks;
+    const int col_off = qrank * 64;
+    uint4* dst_u4 = reinterpret_cast<uint4*>(fc2_in_out);
+
+    for (size_t i = start + tid; i < end; i += nthreads) {
+        const size_t r = i >> 6;
+        const size_t c = i & 63;
+        const size_t src_idx = r * 256 + col_off + c;
+#pragma unroll
+        for (int p = 0; p < kQuadSize; ++p) {
+            const uint4* sp = reinterpret_cast<const uint4*>(peers.large_local[p]);
+            dst_u4[(static_cast<size_t>(p) * rows_per_q + r) * 64 + c] = sp[src_idx];
+        }
+    }
+    __syncthreads();
+    // Trailing intra-quad read-done barrier so fast peers never overwrite large_local before slow peers finish reading!
+    if (tid == 0) {
+        st_release_sys(peers.large_flag[qrank] + bid, target + 1u);
+    }
+    if (tid < kQuadSize && tid != qrank) {
+        const uint32_t* pf = peers.large_flag[tid] + bid;
+        while (!epoch_reached(ld_acquire_sys(pf), target + 1u)) {}
+    }
+    __syncthreads();
+    if (tid == 0) blk_epoch[bid] = target + 1u;
+}
+
+// Direct-P2P Zero-Stage0-Copy Dual-Quad AR8 (separate dst keeps in_peers read-only for alt_stream!)
+__global__ void dual_quad_ar8_p2p_fp16_kernel(
+    P2pQuadPtrs in_peers,
+    uint4* __restrict__ g_dst,
+    size_t vec_count,
+    int qrank,
+    SmallPeerTable peers,
+    void* h_remote_outbox0, void* h_remote_outbox1,
+    void* h_local_inbox0,   void* h_local_inbox1,
+    uint32_t* __restrict__ h_remote_flag,
+    const uint32_t* __restrict__ h_local_flag,
+    uint32_t* __restrict__ blk_epoch,
+    uint32_t* __restrict__ xquad_epoch) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nblocks = gridDim.x;
+    const int nthreads = blockDim.x;
+
+    __shared__ uint32_t s_target, s_xq_target;
+    if (tid == 0) {
+        uint32_t tg = blk_epoch[bid] + 1u;
+        s_target = tg;
+        s_xq_target = xquad_epoch[bid] + 1u;
+        __threadfence_system();
+        st_release_sys(peers.flag0[qrank] + bid, tg);
+    }
+    __syncthreads();
+    const uint32_t target = s_target;
+    const uint32_t xq_target = s_xq_target;
+    const int slot = static_cast<int>(target & 1u);
+    const int xq_slot = static_cast<int>(xq_target & 1u);
+
+    if (tid < kQuadSize && tid != qrank) {
+        const uint32_t* pf = peers.flag0[tid] + bid;
+        while (!epoch_reached(ld_acquire_sys(pf), target)) {}
+    }
+    __syncthreads();
+
+    const size_t quarter_vecs = vec_count / kQuadSize;
+    const size_t q_start = (quarter_vecs * bid) / nblocks;
+    const size_t q_end   = (quarter_vecs * (bid + 1)) / nblocks;
+    const size_t my_q_base = static_cast<size_t>(qrank) * quarter_vecs;
+
+    const uint4* p0 = reinterpret_cast<const uint4*>(in_peers.ptr[0]) + my_q_base;
+    const uint4* p1 = reinterpret_cast<const uint4*>(in_peers.ptr[1]) + my_q_base;
+    const uint4* p2 = reinterpret_cast<const uint4*>(in_peers.ptr[2]) + my_q_base;
+    const uint4* p3 = reinterpret_cast<const uint4*>(in_peers.ptr[3]) + my_q_base;
+    uint4* my_stage1 = reinterpret_cast<uint4*>(peers.stage1[slot][qrank]);
+    uint4* remote_out = reinterpret_cast<uint4*>(xq_slot == 0 ? h_remote_outbox0 : h_remote_outbox1);
+
+    const bool fits_regs = ((q_end - q_start) <= static_cast<size_t>(2 * nthreads));
+    uint4 s_reg0, s_reg1;
+    if (fits_regs) {
+        size_t i0 = q_start + tid;
+        size_t i1 = i0 + nthreads;
+        if (i0 < q_end) { s_reg0 = sum4_half8(p0[i0], p1[i0], p2[i0], p3[i0]); remote_out[i0] = s_reg0; }
+        if (i1 < q_end) { s_reg1 = sum4_half8(p0[i1], p1[i1], p2[i1], p3[i1]); remote_out[i1] = s_reg1; }
+    } else {
+        for (size_t i = q_start + tid; i < q_end; i += nthreads) {
+            uint4 s = sum4_half8(p0[i], p1[i], p2[i], p3[i]);
+            my_stage1[i] = s;
+            remote_out[i] = s;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        st_release_sys(h_remote_flag + bid, xq_target);
+        while (!epoch_reached(ld_acquire_sys(h_local_flag + bid), xq_target)) {}
+    }
+    __syncthreads();
+
+    const uint4* local_in = reinterpret_cast<const uint4*>(xq_slot == 0 ? h_local_inbox0 : h_local_inbox1);
+    if (fits_regs) {
+        size_t i0 = q_start + tid;
+        size_t i1 = i0 + nthreads;
+        if (i0 < q_end) my_stage1[i0] = add_half8(s_reg0, local_in[i0]);
+        if (i1 < q_end) my_stage1[i1] = add_half8(s_reg1, local_in[i1]);
+    } else {
+        for (size_t i = q_start + tid; i < q_end; i += nthreads) {
+            my_stage1[i] = add_half8(my_stage1[i], local_in[i]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        st_release_sys(peers.flag1[qrank] + bid, target);
+    }
+    if (tid < kQuadSize && tid != qrank) {
+        const uint32_t* pf = peers.flag1[tid] + bid;
+        while (!epoch_reached(ld_acquire_sys(pf), target)) {}
+    }
+    __syncthreads();
+
+    const uint4* g0 = reinterpret_cast<const uint4*>(peers.stage1[slot][0]);
+    const uint4* g1 = reinterpret_cast<const uint4*>(peers.stage1[slot][1]);
+    const uint4* g2 = reinterpret_cast<const uint4*>(peers.stage1[slot][2]);
+    const uint4* g3 = reinterpret_cast<const uint4*>(peers.stage1[slot][3]);
+    for (size_t i = q_start + tid; i < q_end; i += nthreads) {
+        g_dst[0 * quarter_vecs + i] = g0[i];
+        g_dst[1 * quarter_vecs + i] = g1[i];
+        g_dst[2 * quarter_vecs + i] = g2[i];
+        g_dst[3 * quarter_vecs + i] = g3[i];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        blk_epoch[bid] = target;
+        xquad_epoch[bid] = xq_target;
+    }
+}
+
+// Direct-P2P Zero-Stage0-Copy Quad AR4 (separate dst keeps in_peers read-only for alt_stream!)
+__global__ void quad_ar4_p2p_fp16_kernel(
+    P2pQuadPtrs in_peers,
+    uint4* __restrict__ g_dst,
+    size_t vec_count,
+    int qrank,
+    SmallPeerTable peers,
+    uint32_t* __restrict__ blk_epoch) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nblocks = gridDim.x;
+    const int nthreads = blockDim.x;
+
+    __shared__ uint32_t s_target;
+    if (tid == 0) {
+        uint32_t tg = blk_epoch[bid] + 1u;
+        s_target = tg;
+        __threadfence_system();
+        st_release_sys(peers.flag0[qrank] + bid, tg);
+    }
+    __syncthreads();
+    const uint32_t target = s_target;
+    if (tid < kQuadSize && tid != qrank) {
+        const uint32_t* pf = peers.flag0[tid] + bid;
+        while (!epoch_reached(ld_acquire_sys(pf), target)) {}
+    }
+    __syncthreads();
+
+    const size_t start = (vec_count * bid) / nblocks;
+    const size_t end   = (vec_count * (bid + 1)) / nblocks;
+    const uint4* p0 = reinterpret_cast<const uint4*>(in_peers.ptr[0]);
+    const uint4* p1 = reinterpret_cast<const uint4*>(in_peers.ptr[1]);
+    const uint4* p2 = reinterpret_cast<const uint4*>(in_peers.ptr[2]);
+    const uint4* p3 = reinterpret_cast<const uint4*>(in_peers.ptr[3]);
+    for (size_t i = start + tid; i < end; i += nthreads) {
+        g_dst[i] = sum4_half8(p0[i], p1[i], p2[i], p3[i]);
+    }
+    __syncthreads();
+    if (tid == 0) blk_epoch[bid] = target;
+}
+
+} // namespace
+
+void dual_quad_routed_f32_rmsnorm_slice(const DualQuadRuntime& rt, int rank,
+                                        P2pQuadPtrs routed_f32_peers,
+                                        const __half* latent_norm_w,
+                                        __half* fc2_in_out,
+                                        int T, cudaStream_t stream) {
+    const auto& g = rt.gpu(rank);
+    SmallPeerTable peers = make_small_peer_table(rt, rank);
+    routed_f32_dual_quad_rmsnorm_4cta_kernel<<<kSmallCommBlocks, 128, 0, stream>>>(
+        routed_f32_peers, latent_norm_w, fc2_in_out, T, g.qrank, peers,
+        g.comm.h_small_remote_outbox[0], g.comm.h_small_remote_outbox[1],
+        g.comm.h_small_local_inbox[0], g.comm.h_small_local_inbox[1],
+        g.comm.h_small_remote_flag, g.comm.h_small_local_flag,
+        g.comm.d_blk_epoch, g.comm.d_xquad_epoch);
+}
+
+void dual_quad_ar8_large_routed_rmsnorm_slice(DualQuadRuntime& rt, int rank,
+                                              const __half* latent_norm_w,
+                                              __half* fc2_in_out,
+                                              int T, int mb_slot) {
+    auto& g = rt.gpu(rank);
+    const int slot = mb_slot & 1;
+    QuadPeerTable peers = rt.quad_peers(rank, slot);
+    const int rows_per_q = T / kQuadSize;
+    CHECK_CUDA(cudaStreamWaitEvent(g.compute_stream, g.ev_h2d_done[slot], 0));
+    CHECK_CUDA(cudaStreamWaitEvent(g.compute_stream, g.ev_d2h_done[slot], 0));
+    quad_large_add_rmsnorm_2048_kernel<<<rows_per_q, 256, 0, g.compute_stream>>>(
+        reinterpret_cast<__half*>(g.comm.d_large_local[slot]),
+        reinterpret_cast<const __half*>(g.comm.d_large_peer[slot]),
+        latent_norm_w, rows_per_q);
+    quad_large_pull_quarter_512_kernel<<<kLargeCommBlocks, 256, 0, g.compute_stream>>>(
+        fc2_in_out, rows_per_q, g.qrank, peers, g.comm.d_large_epoch);
+}
+
+void dual_quad_ar8_p2p_fp16(const DualQuadRuntime& rt, int rank,
+                            P2pQuadPtrs in_peers, __half* dst_out,
+                            size_t count, cudaStream_t stream) {
+    const auto& g = rt.gpu(rank);
+    SmallPeerTable peers = make_small_peer_table(rt, rank);
+    dual_quad_ar8_p2p_fp16_kernel<<<kSmallCommBlocks, 256, 0, stream>>>(
+        in_peers, reinterpret_cast<uint4*>(dst_out), count / 8, g.qrank, peers,
+        g.comm.h_small_remote_outbox[0], g.comm.h_small_remote_outbox[1],
+        g.comm.h_small_local_inbox[0], g.comm.h_small_local_inbox[1],
+        g.comm.h_small_remote_flag, g.comm.h_small_local_flag,
+        g.comm.d_blk_epoch, g.comm.d_xquad_epoch);
+}
+
+void quad_ar4_p2p_fp16(const DualQuadRuntime& rt, int rank,
+                       P2pQuadPtrs in_peers, __half* dst_out,
+                       size_t count, cudaStream_t stream) {
+    const auto& g = rt.gpu(rank);
+    SmallPeerTable peers = make_small_peer_table(rt, rank);
+    quad_ar4_p2p_fp16_kernel<<<kSmallCommBlocks, 256, 0, stream>>>(
+        in_peers, reinterpret_cast<uint4*>(dst_out), count / 8, g.qrank, peers,
+        g.comm.d_blk_epoch);
+}
+
 } // namespace ernie55

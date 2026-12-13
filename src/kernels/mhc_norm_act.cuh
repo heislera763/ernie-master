@@ -86,7 +86,31 @@ void vha_proj_u_fp16(const __half* heads, const float* u_f32, __half* latent,
 void vha_apply_v_fp16(const __half* heads, const __half* latent, const float* v_f32,
                       __half* out, int T, int local_heads, int rank, int D, cudaStream_t stream);
 
+// Refined Pillar 2: Fused VHA apply_v + optional Inverse YaRN RoPE on dims [448..511] in registers!
+void vha_apply_v_inv_rope_fp16(const __half* heads, const __half* latent, const float* v_f32,
+                               const float* rope_hca_cs, const int32_t* d_positions,
+                               __half* out, int T, int local_heads, int rank, int D,
+                               cudaStream_t stream);
+
 // Elementwise add: dst[i] = a[i] + b[i]
 void add_fp16(const __half* a, const __half* b, __half* dst, size_t n, cudaStream_t stream);
+
+// Pillar 1 (1-Wave 64-CTA Zero-Comm Register Fusion + Paper 2 Sec 5 FP16 Weight Compression):
+// Fuses mhc_post + optional DSpark aux mean + mhc_pre_project_rms + Sinkhorn + Combine + RMSNorm!
+// Eliminates mhc_post_kernel (85 launches/step), eliminates R_new re-read, and halves hc.fn HBM read!
+void mhc_post_and_pre_norm(const __half* x_global,       // [T, 4096] FP16
+                           const __half* res_in,         // [T, 4, 4096] FP16 (R_old, read-only across CTAs!)
+                           __half* res_out,              // [T, 4, 4096] FP16 (R_new, distinct from res_in!)
+                           float* hc_post,               // [T, 4] FP32 (in: prev, out: next!)
+                           float* hc_comb,               // [T, 16] FP32 (in: prev, out: next!)
+                           const HcWeights& hc_next,     // next mHC weights
+                           const __half* norm_w_next,    // [4096] FP16
+                           __half* x_norm_out,           // [T, 4096] FP16
+                           float* part64_scratch,        // [T, 64, 25] FP32
+                           __half* aux_concat_base,      // optional [T, 12288] FP16
+                           int aux_stage_idx,            // 0, 1, or 2
+                           int T,
+                           bool use_fp16_fn,
+                           cudaStream_t stream);
 
 } // namespace ernie55

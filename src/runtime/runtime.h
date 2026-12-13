@@ -120,6 +120,7 @@ struct GpuContext {
     cudaEvent_t ev_d2h_chunk[kNumPingPongSlots][kDmaChunks] = {};
     cudaEvent_t ev_h2d_chunk[kNumPingPongSlots][kDmaChunks] = {};
     cudaEvent_t ev_alt_done                    = nullptr;
+    cudaEvent_t ev_alt_start                   = nullptr;
 
     CommBuffers comm;
     GpuArena scratch; // per-step scratch arena (reset between steps / microbatches)

@@ -56,7 +56,8 @@ void fused_kv_norm_rope_store_hca(const __half* kv_in,
                                   const int32_t* d_positions,
                                   __half* dst,
                                   int T, int kv_in_stride, int ring_mask,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const int32_t* d_accepted_ptr = nullptr);
 
 // In-place INVERSE interleaved YaRN RoPE on o [T, 8, 512] last 64 dims [448..511].
 void inv_rope_hca_inplace(__half* o,
@@ -75,6 +76,13 @@ void hca_c128_compress_and_store(const float* kv_score,
                                  HcaLayerKvCache& kv_cache,
                                  int T,
                                  cudaStream_t stream);
+
+// Fast non-boundary path: writes kv_score [T, 1024] into comp_ring without launching reducer!
+void hca_c128_write_ring_only(const float* kv_score,
+                              const int32_t* d_positions,
+                              HcaLayerKvCache& kv_cache,
+                              int T,
+                              cudaStream_t stream);
 
 // Target HCA dual-bank attention (SWA=128 + c128 compressed history + attn_sink):
 //   q: [T, 8, 512] FP16 -> o: [T, 8, 512] FP16

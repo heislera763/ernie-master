@@ -864,8 +864,10 @@ void moe_nvfp4_forward(const __half* latent,
             sc.d_num_unique, sc.active_exp, sc.active_mask, sc.active_w,
             sc.routed_f32, T);
 
-        f32_to_fp16_vec_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
-            sc.routed_f32, routed_out, out_elems);
+        if (routed_out != nullptr) {
+            f32_to_fp16_vec_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+                sc.routed_f32, routed_out, out_elems);
+        }
         return;
     }
 

@@ -87,6 +87,13 @@ struct EngineScratch {
         __half*  routed    = nullptr;     // [max_T, 2048]
         __half*  fc2_in    = nullptr;     // [max_T, 512]
 
+        // Prototype decode-only (T <= 8) race-free overlap & fused mHC/VHA scratch (< 512 KB)
+        __half*  sub_out_global = nullptr; // [8, 4096]
+        __half*  vha_lat_global = nullptr; // [8, 16, 512]
+        __half*  res_base       = nullptr; // [8, 4, 4096] (ping-pong partner for m.residual!)
+        float*   hc_part32      = nullptr; // [64, 8, 25]
+        __half*  sh_gu          = nullptr; // [8, 1024]
+
         // Aux capture [aux40 | aux41 | aux42] for DSpark target KV injection
         __half*  aux_concat = nullptr;    // [max_T, 12288]
     };
@@ -105,6 +112,7 @@ struct EngineScratch {
     int32_t* argmax_out        = nullptr; // [8]
 
     // DSpark Draft & KV-injection static buffers
+    __half*  main_proj_local   = nullptr; // [max_T, 1024] (Quad-TP4 shard before AG4!)
     __half*  main_proj_out     = nullptr; // [max_T, 4096]
     __half*  main_norm_out     = nullptr; // [max_T, 4096]
     __half*  commit_kv_tmp     = nullptr; // [max_T, 512]
@@ -126,16 +134,20 @@ struct EngineScratch {
     int32_t* h_out_ids = nullptr;
 
     // Captured CUDA Graphs (per GPU, replayed in lockstep across all 8 GPUs!)
-    cudaGraphExec_t target_verify_graph          = nullptr; // M = 8 target verify + aux + lm_head + argmax
-    cudaGraphExec_t target_single_graph          = nullptr; // M = 1 target decode (when DSpark disabled)
-    cudaGraphExec_t dspark_draft_greedy_graph    = nullptr; // M = 7 draft + lm_head + 7-step Markov greedy
+    cudaGraphExec_t target_verify_graph           = nullptr; // M = 8 fast non-boundary verify (hides comp_wkv_gate behind VHA!)
+    cudaGraphExec_t target_verify_graph_bnd       = nullptr; // M = 8 exact c128-boundary verify ((cur_pos & 127) >= 120)
+    cudaGraphExec_t target_single_graph           = nullptr; // M = 1 target decode (when DSpark disabled)
+    cudaGraphExec_t dspark_draft_greedy_graph     = nullptr; // M = 7 draft + lm_head + 7-step Markov greedy
     cudaGraphExec_t dspark_draft_stochastic_graph = nullptr; // M = 7 draft + lm_head + 7-step Markov Gumbel-Max!
+    cudaGraphExec_t dspark_kv_inject_graph        = nullptr; // M = 8 GPU-driven Quad-TP4 aux KV inject (gated by accepted!)
 
     void destroy() {
         if (target_verify_graph)           { cudaGraphExecDestroy(target_verify_graph);           target_verify_graph = nullptr; }
+        if (target_verify_graph_bnd)       { cudaGraphExecDestroy(target_verify_graph_bnd);       target_verify_graph_bnd = nullptr; }
         if (target_single_graph)           { cudaGraphExecDestroy(target_single_graph);           target_single_graph = nullptr; }
         if (dspark_draft_greedy_graph)     { cudaGraphExecDestroy(dspark_draft_greedy_graph);     dspark_draft_greedy_graph = nullptr; }
         if (dspark_draft_stochastic_graph) { cudaGraphExecDestroy(dspark_draft_stochastic_graph); dspark_draft_stochastic_graph = nullptr; }
+        if (dspark_kv_inject_graph)        { cudaGraphExecDestroy(dspark_kv_inject_graph);        dspark_kv_inject_graph = nullptr; }
         if (h_tokens)  { cudaFreeHost(h_tokens);  h_tokens = nullptr; }
         if (h_pos)     { cudaFreeHost(h_pos);     h_pos = nullptr; }
         if (h_out_ids) { cudaFreeHost(h_out_ids); h_out_ids = nullptr; }
@@ -172,6 +184,9 @@ public:
     // of the final prompt token (exact post-multimax logits on CPU!).
     std::vector<float> prefill_and_get_logits(const std::vector<int32_t>& prompt_tokens);
 
+    // Fine-grained per-operator GPU timing + Paper 2 cross-quad cancellation probe
+    void profile_hotpath(const std::vector<int32_t>& prompt_tokens);
+
     int max_context() const { return max_context_; }
     void set_active_spin(bool active) { rt_.set_active_spin(active); }
     double load_time_sec() const { return load_time_sec_; }
@@ -189,12 +204,16 @@ private:
     double load_time_sec_ = 0.0;
     bool initialized_ = false;
     bool graphs_captured_ = false;
+    int proto_mask_ = 31; // bit0=P1(mHC-split), bit1=P2(VHA-fused), bit2=P3(branch-overlap), bit3=P4(routed-f32), bit4=P5(gated-wo_a)
 
     // Internal per-rank GPU execution primitives (called inside rt_.run_all)
-    void run_target_layer(int rank, int layer_id, int T, int pos0_host, int mb_slot, bool capture_aux);
+    void run_target_layer(int rank, int layer_id, int T, int pos0_host, int mb_slot, bool capture_aux,
+                          bool skip_pre_mhc = false, bool defer_comp = false);
     void run_target_forward(int rank, int T, int pos0_host, int mb_slot,
-                            bool run_lm_head_all_rows, bool run_lm_head_last_row, bool capture_aux);
-    void run_dspark_kv_inject(int rank, const __half* aux_concat, const int32_t* d_pos, int count);
+                            bool run_lm_head_all_rows, bool run_lm_head_last_row, bool capture_aux,
+                            bool defer_comp = false);
+    void run_dspark_kv_inject(int rank, const __half* aux_concat, const int32_t* d_pos, int count,
+                              const int32_t* d_accepted_ptr = nullptr);
     void run_dspark_draft_base(int rank);
     void run_dspark_markov_greedy(int rank);
     void run_dspark_markov_stochastic(int rank);

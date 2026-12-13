@@ -283,7 +283,7 @@ size_t compute_model_arena_bytes(int max_rope_pos) {
     }
 
     // DSpark Draft
-    add(size_t(kHiddenSize) * (kDsparkNumStages * kHiddenSize), 2); // main_proj [4096, 12288]
+    add(size_t(kHiddenSize / kQuadSize) * (kDsparkNumStages * kHiddenSize), 2); // main_proj Quad-TP4 [1024, 12288]
     add(kHiddenSize, 2);                                             // main_norm
     for (int s = 0; s < kDsparkNumStages; ++s) {
         add(kHiddenSize, 2);
@@ -404,7 +404,7 @@ void allocate_model_weights(ModelWeights& mw, int max_rope_pos) {
     }
 
     auto& d = mw.draft;
-    d.main_proj = a.alloc<__half>(size_t(kHiddenSize) * (kDsparkNumStages * kHiddenSize));
+    d.main_proj = a.alloc<__half>(size_t(kHiddenSize / kQuadSize) * (kDsparkNumStages * kHiddenSize));
     d.main_norm = a.alloc<__half>(kHiddenSize);
     for (int s = 0; s < kDsparkNumStages; ++s) {
         auto& st = d.stages[s];
@@ -1107,8 +1107,11 @@ double load_ernie55_weights(DualQuadRuntime& rt,
             } else if (name.rfind("model.mtp.", 0) == 0) {
                 std::string rest = name.substr(10); // after "model.mtp."
                 if (rest == "feature_projection.weight") {
-                    up.bf16_to_fp16(ptr, mw.draft.main_proj,
-                                    size_t(kHiddenSize) * (kDsparkNumStages * kHiddenSize));
+                    const size_t q_rows = kHiddenSize / kQuadSize; // 1024
+                    const size_t cols = kDsparkNumStages * kHiddenSize; // 12288
+                    const int qr = quad_local_rank(up.rank);
+                    up.bf16_to_fp16(ptr + size_t(qr) * q_rows * cols * 2, mw.draft.main_proj,
+                                    q_rows * cols);
                     handled = true;
                 } else if (rest == "feature_norm.weight") {
                     up.bf16_to_fp16(ptr, mw.draft.main_norm, kHiddenSize);

@@ -21,6 +21,10 @@ struct SmallPeerTable {
     void*     tiny_stage[kNumPingPongSlots][kQuadSize];
 };
 
+struct P2pQuadPtrs {
+    void* ptr[kQuadSize];
+};
+
 SmallPeerTable make_small_peer_table(const DualQuadRuntime& rt, int rank);
 
 // ============================================================================
@@ -161,5 +165,36 @@ void dual_quad_allreduce_fp16(DualQuadRuntime& rt, int rank,
 void dual_quad_allgather_bytes(DualQuadRuntime& rt, int rank,
                                const void* local_in, void* full_out,
                                size_t slice_bytes, int mb_slot);
+
+// ============================================================================
+// Research-Prototype Fused Representation & Topology Collectives (Graph-safe!)
+// ============================================================================
+
+// Pillar 4 Decode (Paper 1 Prop 1 + Paper 2 Sec 5):
+// Fused Direct-P2P routed_f32 Dual-Quad Reduce (exact FP32 cross-quad wire!) +
+// 32-Byte Scalar sum_sq Quad AR4 + Local-Quarter RMSNorm -> fc2_in [T, 512] FP16!
+// Replaces f32_to_fp16 + AR8(routed 32KB) + rmsnorm_slice_quad!
+void dual_quad_routed_f32_rmsnorm_slice(const DualQuadRuntime& rt, int rank,
+                                        P2pQuadPtrs routed_f32_peers,
+                                        const __half* latent_norm_w,
+                                        __half* fc2_in_out,
+                                        int T, cudaStream_t stream);
+
+// Pillar 4 Prefill (T > 8): Replaces dual_quad_ar8_large_ag + rmsnorm_slice_quad!
+// Normalizes each rank's T/4 full 2048-dim rows in registers after H2D add,
+// then pulls ONLY each rank's 512-col quarter directly into fc2_in [T, 512] (4x less NVLink2!).
+void dual_quad_ar8_large_routed_rmsnorm_slice(DualQuadRuntime& rt, int rank,
+                                              const __half* latent_norm_w,
+                                              __half* fc2_in_out,
+                                              int T, int mb_slot);
+
+// Direct-P2P Zero-Stage0-Copy uint4 AR8 / AR4 with separate output buffer (keeps input read-only!)
+void dual_quad_ar8_p2p_fp16(const DualQuadRuntime& rt, int rank,
+                            P2pQuadPtrs in_peers, __half* dst_out,
+                            size_t count, cudaStream_t stream);
+
+void quad_ar4_p2p_fp16(const DualQuadRuntime& rt, int rank,
+                       P2pQuadPtrs in_peers, __half* dst_out,
+                       size_t count, cudaStream_t stream);
 
 } // namespace ernie55

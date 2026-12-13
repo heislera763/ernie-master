@@ -13,6 +13,13 @@ void linear_fp16_out_fp16(const __half* X, const __half* W, __half* Y,
                           cublasHandle_t cublas, cudaStream_t stream,
                           bool accumulate = false);
 
+// Fused linear projection + round_sigmoid gate multiply (M <= 8 fast path; falls back for M > 8):
+//   Y [M, N] = fp16(X * W^T) * fp16(sigmoid(fp32(gate[m, n])))
+void linear_fp16_gated_out_fp16(const __half* X, const __half* W,
+                                const __half* gate, __half* Y,
+                                int M, int N, int K, int gate_row_stride,
+                                cublasHandle_t cublas, cudaStream_t stream);
+
 // General linear projection with FP32 output (e.g. router gate_weight, compressor wkv_gate, markov_w2)
 void linear_fp16_out_fp32(const __half* X, const __half* W, float* Y,
                           int M, int N, int K,

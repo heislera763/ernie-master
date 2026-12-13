@@ -820,6 +820,63 @@ __global__ void vha_apply_v_kernel(const __half* __restrict__ heads,  // [T, 8, 
     }
 }
 
+// Fused VHA apply_v + Inverse YaRN RoPE on dims [448..511] in registers (eliminates inv_rope kernel + HBM pass!)
+__global__ void vha_apply_v_inv_rope_kernel(const __half* __restrict__ heads,    // [T, 8, 512]
+                                            const __half* __restrict__ latent,   // [T, 16, 512]
+                                            const float* __restrict__ v_f32,     // [8, 16]
+                                            const float* __restrict__ rope_cs,   // [max_pos, 64]
+                                            const int32_t* __restrict__ d_positions,
+                                            __half* __restrict__ out,            // [T, 8, 512]
+                                            int T) {
+    constexpr int D = kHcaHeadDim; // 512
+    constexpr int D2 = D >> 1;     // 256
+    const int t = blockIdx.x;
+    const int d2 = blockIdx.y * blockDim.x + threadIdx.x; // 0..255
+    if (t >= T || d2 >= D2) return;
+
+    __shared__ float s_v[8][16];
+    if (threadIdx.x < 128) s_v[threadIdx.x >> 4][threadIdx.x & 15] = v_f32[threadIdx.x];
+    __syncthreads();
+
+    float2 l_val[16];
+    const __half2* l_base = reinterpret_cast<const __half2*>(latent + static_cast<size_t>(t) * 16 * D) + d2;
+#pragma unroll
+    for (int rr = 0; rr < 16; ++rr) {
+        l_val[rr] = __half22float2(__ldg(l_base + rr * D2));
+    }
+
+    const bool is_rope = (d2 >= (kHcaQkNopeDim >> 1)); // d2 >= 224 => dims [448..511]
+    float cos_v = 1.0f, sin_v = 0.0f;
+    if (is_rope) {
+        const int pos = d_positions[t];
+        const int pair = d2 - (kHcaQkNopeDim >> 1); // 0..31
+        const float* f = rope_cs + static_cast<size_t>(pos) * 64;
+        cos_v = f[pair * 2];
+        sin_v = f[pair * 2 + 1];
+    }
+
+    const __half2* h_base = reinterpret_cast<const __half2*>(heads + static_cast<size_t>(t) * 8 * D) + d2;
+    __half2* o_base = reinterpret_cast<__half2*>(out + static_cast<size_t>(t) * 8 * D) + d2;
+#pragma unroll
+    for (int hh = 0; hh < 8; ++hh) {
+        float2 acc = __half22float2(__ldg(h_base + hh * D2));
+#pragma unroll
+        for (int rr = 0; rr < 16; ++rr) {
+            float v = s_v[hh][rr];
+            acc.x = fmaf(v, l_val[rr].x, acc.x);
+            acc.y = fmaf(v, l_val[rr].y, acc.y);
+        }
+        __half2 hsum = __floats2half2_rn(acc.x, acc.y);
+        if (is_rope) {
+            float2 s = __half22float2(hsum);
+            o_base[hh * D2] = __floats2half2_rn(s.x * cos_v + s.y * sin_v,
+                                                s.y * cos_v - s.x * sin_v);
+        } else {
+            o_base[hh * D2] = hsum;
+        }
+    }
+}
+
 __global__ void add_fp16_kernel(const __half* __restrict__ a,
                                 const __half* __restrict__ b,
                                 __half* __restrict__ dst,
@@ -992,10 +1049,353 @@ void vha_apply_v_fp16(const __half* heads, const __half* latent, const float* v_
     vha_apply_v_kernel<<<grid, 128, 0, stream>>>(heads, latent, v_f32, out, T, D);
 }
 
+void vha_apply_v_inv_rope_fp16(const __half* heads, const __half* latent, const float* v_f32,
+                               const float* rope_hca_cs, const int32_t* d_positions,
+                               __half* out, int T, int /*local_heads*/, int /*rank*/, int D,
+                               cudaStream_t stream) {
+    if (T <= 0) return;
+    if (D == kHcaHeadDim && rope_hca_cs != nullptr) {
+        dim3 grid(T, (D / 2) / 128);
+        vha_apply_v_inv_rope_kernel<<<grid, 128, 0, stream>>>(
+            heads, latent, v_f32, rope_hca_cs, d_positions, out, T);
+    } else {
+        dim3 grid(T, (D / 2) / 128);
+        vha_apply_v_kernel<<<grid, 128, 0, stream>>>(heads, latent, v_f32, out, T, D);
+    }
+}
+
 void add_fp16(const __half* a, const __half* b, __half* dst, size_t n, cudaStream_t stream) {
     if (n == 0) return;
     size_t n_vec = n / 8;
     add_fp16_kernel<<<(n_vec + 255) / 256, 256, 0, stream>>>(a, b, dst, n_vec);
+}
+
+// ============================================================================
+// Refined Pillar 1: 1-Wave 64-CTA Zero-Comm Fused mhc_post + Aux + mhc_project_rms
+//   Grid: 64 CTAs (1 single wave on 80-SM V100!) x 256 threads (8 warps x 3 ch = 24 ch!)
+//   Computes R_new ONCE (zero 6x redundancy!), 4 KB smem, halves hc.fn HBM read (-67 MB/step)!
+// ============================================================================
+namespace {
+
+template <int T_MAX, bool USE_FP16_FN>
+__global__ void mhc_post_and_project_rms_64cta_kernel(
+    const __half* __restrict__ x_global,      // [T, 4096] FP16
+    const __half* __restrict__ res_in,        // [T, 4, 4096] FP16 (R_old, read-only!)
+    __half* __restrict__ res_out,             // [T, 4, 4096] FP16 (R_new, distinct!)
+    const float* __restrict__ hc_post_prev,   // [T, 4] FP32
+    const float* __restrict__ hc_comb_prev,   // [T, 16] FP32
+    const void* __restrict__ fn_next,         // [24, 16384] FP16 or FP32
+    float* __restrict__ part64_out,           // [T, 64, 25] FP32
+    __half* __restrict__ aux_concat_base,     // optional [T, 12288] FP16
+    int aux_stage_idx,
+    int T) {
+    const int split_d = blockIdx.x;  // 0..63 -> 64 cols each = 4096 exact!
+    const int tid     = threadIdx.x; // 0..255 (8 warps)
+    const int wid     = tid >> 5;    // 0..7 -> 3 channels/warp = 24 exact!
+    const int lane    = tid & 31;    // 0..31 -> 2 cols/lane = 64 cols exact!
+    const int d_base  = split_d * 64;
+
+    __shared__ __half sR[T_MAX][4][64]; // only 4 KB for T_MAX=8!
+    __shared__ float  sPost[T_MAX][4];
+    __shared__ float  sComb[T_MAX][16];
+    __shared__ float  sSqWarp[8][T_MAX];
+
+    if (tid < T * 4)  sPost[tid >> 2][tid & 3]  = hc_post_prev[tid];
+    if (tid < T * 16) sComb[tid >> 4][tid & 15] = hc_comb_prev[tid];
+    __syncthreads();
+
+    // 1. Compute R_new[t, 0..3, d_base..d_base+63] ONCE across all 256 threads!
+    float my_sq[T_MAX];
+#pragma unroll
+    for (int t = 0; t < T_MAX; ++t) my_sq[t] = 0.0f;
+
+    const int total_td = T * 64;
+    for (int idx = tid; idx < total_td; idx += 256) {
+        const int t = idx >> 6;
+        const int d_loc = idx & 63;
+        const int d = d_base + d_loc;
+
+        float xv = __half2float(__ldg(x_global + static_cast<size_t>(t) * kHiddenSize + d));
+        const __half* r_in_row = res_in + static_cast<size_t>(t) * kHcFlatDim + d;
+        float r0 = __half2float(__ldg(r_in_row + 0 * kHiddenSize));
+        float r1 = __half2float(__ldg(r_in_row + 1 * kHiddenSize));
+        float r2 = __half2float(__ldg(r_in_row + 2 * kHiddenSize));
+        float r3 = __half2float(__ldg(r_in_row + 3 * kHiddenSize));
+
+        const float* P = sPost[t];
+        const float* C = sComb[t];
+        float n0 = fmaf(P[0], xv, fmaf(C[0], r0, fmaf(C[4], r1, fmaf(C[8],  r2, C[12] * r3))));
+        float n1 = fmaf(P[1], xv, fmaf(C[1], r0, fmaf(C[5], r1, fmaf(C[9],  r2, C[13] * r3))));
+        float n2 = fmaf(P[2], xv, fmaf(C[2], r0, fmaf(C[6], r1, fmaf(C[10], r2, C[14] * r3))));
+        float n3 = fmaf(P[3], xv, fmaf(C[3], r0, fmaf(C[7], r1, fmaf(C[11], r2, C[15] * r3))));
+
+        __half h0 = __float2half_rn(n0), h1 = __float2half_rn(n1);
+        __half h2 = __float2half_rn(n2), h3 = __float2half_rn(n3);
+        sR[t][0][d_loc] = h0;
+        sR[t][1][d_loc] = h1;
+        sR[t][2][d_loc] = h2;
+        sR[t][3][d_loc] = h3;
+
+        __half* r_out_row = res_out + static_cast<size_t>(t) * kHcFlatDim + d;
+        r_out_row[0 * kHiddenSize] = h0;
+        r_out_row[1 * kHiddenSize] = h1;
+        r_out_row[2 * kHiddenSize] = h2;
+        r_out_row[3 * kHiddenSize] = h3;
+
+        float f0 = __half2float(h0), f1 = __half2float(h1);
+        float f2 = __half2float(h2), f3 = __half2float(h3);
+        my_sq[t] += f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3;
+        if (aux_concat_base != nullptr) {
+            aux_concat_base[(static_cast<size_t>(t) * kDsparkNumStages + aux_stage_idx) * kHiddenSize + d] =
+                __float2half_rn(0.25f * (f0 + f1 + f2 + f3));
+        }
+    }
+
+    unsigned mask = 0xffffffffu;
+#pragma unroll
+    for (int t = 0; t < T_MAX; ++t) {
+        if (t < T) {
+            float s = my_sq[t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(mask, s, off);
+            if (lane == 0) sSqWarp[wid][t] = s;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < T) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) tot += sSqWarp[w][lane];
+        part64_out[(static_cast<size_t>(lane) * 64 + split_d) * 25 + 24] = tot;
+    }
+
+    // 2. Dot <R_new, fn_next[ch]>: 8 warps x 3 channels = 24 channels, 32 lanes x 2 cols = 64 cols!
+    const int d_loc2 = lane * 2;
+    const int d2 = d_base + d_loc2;
+
+    // Preload sR[t][i][d_loc2..d_loc2+1] into registers ONCE across all 3 channels!
+    float2 rf[T_MAX][4];
+#pragma unroll
+    for (int t = 0; t < T_MAX; ++t) {
+        if (t < T) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                __half2 rh = *reinterpret_cast<const __half2*>(&sR[t][i][d_loc2]);
+                rf[t][i] = __half22float2(rh);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int rc = 0; rc < 3; ++rc) {
+        const int ch = wid * 3 + rc;
+        float acc[T_MAX];
+#pragma unroll
+        for (int t = 0; t < T_MAX; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 wf;
+            if constexpr (USE_FP16_FN) {
+                const __half* fnp = static_cast<const __half*>(fn_next) +
+                                    static_cast<size_t>(ch) * kHcFlatDim + i * kHiddenSize + d2;
+                wf = __half22float2(__ldg(reinterpret_cast<const __half2*>(fnp)));
+            } else {
+                const float* fnp = static_cast<const float*>(fn_next) +
+                                   static_cast<size_t>(ch) * kHcFlatDim + i * kHiddenSize + d2;
+                wf = __ldg(reinterpret_cast<const float2*>(fnp));
+            }
+#pragma unroll
+            for (int t = 0; t < T_MAX; ++t) {
+                if (t < T) {
+                    acc[t] = fmaf(wf.x, rf[t][i].x, fmaf(wf.y, rf[t][i].y, acc[t]));
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T_MAX; ++t) {
+            if (t < T) {
+                float s = acc[t];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(mask, s, off);
+                if (lane == 0) {
+                    part64_out[(static_cast<size_t>(t) * 64 + split_d) * 25 + ch] = s;
+                }
+            }
+        }
+    }
+}
+
+__global__ void mhc_finalize_combine_norm_64splits_kernel(
+    const __half* __restrict__ residual,   // [T, 4, 4096]
+    const float* __restrict__ part64,      // [T, 64, 25]
+    const float* __restrict__ hc_scale,    // [3]
+    const float* __restrict__ hc_base,     // [24]
+    const __half* __restrict__ norm_w,     // [4096]
+    __half* __restrict__ normed_out,       // [T, 4096]
+    float* __restrict__ post_out,          // [T, 4]
+    float* __restrict__ comb_out,          // [T, 16]
+    int T) {
+    const int tok = blockIdx.x;
+    if (tok >= T) return;
+    const int tid = threadIdx.x;
+
+    __shared__ float s_mix[25];
+    __shared__ float s_pre[4];
+
+    if (tid < 32) {
+        if (tid < 25) {
+            const float* p = part64 + static_cast<size_t>(tok) * 64 * 25 + tid;
+            float sum = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 64; ++s) sum += p[s * 25];
+            s_mix[tid] = sum;
+        }
+        __syncwarp();
+
+        const float rms_inv = 1.0f / (sqrtf(s_mix[24] * (1.0f / static_cast<float>(kHcFlatDim))) + kRmsNormEps);
+        if (tid < 16) {
+            constexpr unsigned kMask16 = 0x0000ffffu;
+            float v = s_mix[8 + tid] * rms_inv * hc_scale[2] + hc_base[8 + tid];
+            float rmax = fmaxf(v, __shfl_xor_sync(kMask16, v, 1));
+            rmax = fmaxf(rmax, __shfl_xor_sync(kMask16, rmax, 2));
+            float c = __expf(v - rmax);
+            float rsum = c + __shfl_xor_sync(kMask16, c, 1);
+            rsum += __shfl_xor_sync(kMask16, rsum, 2);
+            c = __fdividef(c, rsum) + kHcEps;
+
+            float csum = c + __shfl_xor_sync(kMask16, c, 4);
+            csum += __shfl_xor_sync(kMask16, csum, 8);
+            c = __fdividef(c, csum + kHcEps);
+
+#pragma unroll
+            for (int it = 0; it < kHcSinkhornIters - 1; ++it) {
+                float rs = c + __shfl_xor_sync(kMask16, c, 1);
+                rs += __shfl_xor_sync(kMask16, rs, 2);
+                c = __fdividef(c, rs + kHcEps);
+                float cs = c + __shfl_xor_sync(kMask16, c, 4);
+                cs += __shfl_xor_sync(kMask16, cs, 8);
+                c = __fdividef(c, cs + kHcEps);
+            }
+            comb_out[static_cast<size_t>(tok) * 16 + tid] = c;
+        } else if (tid < 20) {
+            const int j = tid - 16;
+            float v_pre = s_mix[j] * rms_inv * hc_scale[0] + hc_base[j];
+            s_pre[j] = __fdividef(1.0f, 1.0f + __expf(-v_pre)) + kHcEps;
+            float v_post = s_mix[4 + j] * rms_inv * hc_scale[1] + hc_base[4 + j];
+            post_out[static_cast<size_t>(tok) * 4 + j] = __fdividef(kHcPostMult, 1.0f + __expf(-v_post));
+        }
+    }
+    __syncthreads();
+
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const uint4* r0 = reinterpret_cast<const uint4*>(residual + (static_cast<size_t>(tok) * 4 + 0) * kHiddenSize);
+    const uint4* r1 = reinterpret_cast<const uint4*>(residual + (static_cast<size_t>(tok) * 4 + 1) * kHiddenSize);
+    const uint4* r2 = reinterpret_cast<const uint4*>(residual + (static_cast<size_t>(tok) * 4 + 2) * kHiddenSize);
+    const uint4* r3 = reinterpret_cast<const uint4*>(residual + (static_cast<size_t>(tok) * 4 + 3) * kHiddenSize);
+    const uint4* wr = reinterpret_cast<const uint4*>(norm_w);
+    uint4* yr = reinterpret_cast<uint4*>(normed_out + static_cast<size_t>(tok) * kHiddenSize);
+
+    uint4 comb_reg[2];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        int i = tid + u * 256;
+        uint4 v0 = r0[i], v1 = r1[i], v2 = r2[i], v3 = r3[i];
+        const __half2* h0 = reinterpret_cast<const __half2*>(&v0);
+        const __half2* h1 = reinterpret_cast<const __half2*>(&v1);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v2);
+        const __half2* h3 = reinterpret_cast<const __half2*>(&v3);
+        __half2* ho = reinterpret_cast<__half2*>(&comb_reg[u]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 a0 = __half22float2(h0[j]);
+            float2 a1 = __half22float2(h1[j]);
+            float2 a2 = __half22float2(h2[j]);
+            float2 a3 = __half22float2(h3[j]);
+            __half2 ch = __floats2half2_rn(
+                p0 * a0.x + p1 * a1.x + p2 * a2.x + p3 * a3.x,
+                p0 * a0.y + p1 * a1.y + p2 * a2.y + p3 * a3.y);
+            ho[j] = ch;
+            float2 cf = __half22float2(ch);
+            sum_sq += cf.x * cf.x + cf.y * cf.y;
+        }
+    }
+
+    unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_down_sync(mask, sum_sq, off);
+    __shared__ float s_sum[8];
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_sum[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_sum[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+        if (lane == 0) s_sum[0] = rsqrtf(v * (1.0f / static_cast<float>(kHiddenSize)) + kRmsNormEps);
+    }
+    __syncthreads();
+    const float inv_rms = s_sum[0];
+
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        int i = tid + u * 256;
+        uint4 wv = __ldg(wr + i);
+        uint4 ov;
+        const __half2* ch = reinterpret_cast<const __half2*>(&comb_reg[u]);
+        const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+        __half2* oh = reinterpret_cast<__half2*>(&ov);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 cf = __half22float2(ch[j]);
+            float2 wf = __half22float2(wh[j]);
+            oh[j] = __floats2half2_rn(cf.x * inv_rms * wf.x, cf.y * inv_rms * wf.y);
+        }
+        yr[i] = ov;
+    }
+}
+
+} // namespace
+
+void mhc_post_and_pre_norm(const __half* x_global,
+                           const __half* res_in,
+                           __half* res_out,
+                           float* hc_post,
+                           float* hc_comb,
+                           const HcWeights& hc_next,
+                           const __half* norm_w_next,
+                           __half* x_norm_out,
+                           float* part64_scratch,
+                           __half* aux_concat_base,
+                           int aux_stage_idx,
+                           int T,
+                           bool use_fp16_fn,
+                           cudaStream_t stream) {
+    if (T <= 0) return;
+    if (T == 1) {
+        if (use_fp16_fn) {
+            mhc_post_and_project_rms_64cta_kernel<1, true><<<64, 256, 0, stream>>>(
+                x_global, res_in, res_out, hc_post, hc_comb, hc_next.fn_fp16,
+                part64_scratch, aux_concat_base, aux_stage_idx, 1);
+        } else {
+            mhc_post_and_project_rms_64cta_kernel<1, false><<<64, 256, 0, stream>>>(
+                x_global, res_in, res_out, hc_post, hc_comb, hc_next.fn,
+                part64_scratch, aux_concat_base, aux_stage_idx, 1);
+        }
+    } else {
+        if (use_fp16_fn) {
+            mhc_post_and_project_rms_64cta_kernel<8, true><<<64, 256, 0, stream>>>(
+                x_global, res_in, res_out, hc_post, hc_comb, hc_next.fn_fp16,
+                part64_scratch, aux_concat_base, aux_stage_idx, T);
+        } else {
+            mhc_post_and_project_rms_64cta_kernel<8, false><<<64, 256, 0, stream>>>(
+                x_global, res_in, res_out, hc_post, hc_comb, hc_next.fn,
+                part64_scratch, aux_concat_base, aux_stage_idx, T);
+        }
+    }
+    mhc_finalize_combine_norm_64splits_kernel<<<T, 256, 0, stream>>>(
+        res_out, part64_scratch, hc_next.scale, hc_next.base, norm_w_next,
+        x_norm_out, hc_post, hc_comb, T);
 }
 
 } // namespace ernie55

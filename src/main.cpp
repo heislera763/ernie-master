@@ -30,6 +30,7 @@ void print_usage(const char* prog) {
         "  serve   Start OpenAI-compatible HTTP/1.1 + SSE server\n"
         "  bench   Run end-to-end prefill & decode throughput benchmarks (temp=0)\n"
         "  parity  Run greedy generation & top-k logit dump for parity verification\n"
+        "  profile Run per-operator GPU timing breakdown & cross-quad cancellation audit\n"
         "Options:\n"
         "  --model <dir>          Checkpoint dir (default: /home/alexander/models/sglang/dealignai-ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4)\n"
         "  --served-model-name <S>Model ID advertised by /v1/models (default: ernie-5.5-flash-nvfp4)\n"
@@ -184,6 +185,24 @@ int main(int argc, char** argv) {
                             ? ((st2.generated_tokens - 1) / (st2.decode_ms / 1e3))
                             : 0.0);
         }
+        return 0;
+    }
+
+    if (mode == "profile") {
+        std::string base_para =
+            "The NVIDIA Tesla V100-SXM2-32GB GPU is based on the Volta architecture (SM70), featuring 80 Streaming "
+            "Multiprocessors, 640 Tensor Cores executing native HMMA.884 FP16 matrix multiply-accumulate with FP32 "
+            "accumulation, 32 GB of HBM2 delivering over 877 MHz memory clock, and six NVLink 2.0 links arranged in "
+            "a fully connected K4 quad topology within each 4-GPU baseboard. ";
+        auto para_ids = tok.encode_text(base_para, false);
+        std::vector<int32_t> p_ids;
+        p_ids.push_back(kMaskTokenId);
+        while (p_ids.size() < 4096) {
+            size_t rem = 4096 - p_ids.size();
+            size_t n = std::min(rem, para_ids.size());
+            p_ids.insert(p_ids.end(), para_ids.begin(), para_ids.begin() + n);
+        }
+        engine.profile_hotpath(p_ids);
         return 0;
     }
 
