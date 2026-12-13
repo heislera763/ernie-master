@@ -1,0 +1,28 @@
+# Build outputs
+build/
+*.o
+*.a
+*.so
+*.d
+*.cubin
+*.ptx
+*.fatbin
+
+# Compiled standalone microbenchmark binaries
+/bench/bench_*
+!/bench/*.cu
+!/bench/*.cpp
+!/bench/*.h
+!/bench/*.cuh
+!/bench/*.py
+!/bench/*.sh
+
+# Local artifacts / traces / editor files
+*.log
+*.nsys-rep
+*.ncu-rep
+*.csv
+*.json
+.vscode/
+*.swp
+*~
