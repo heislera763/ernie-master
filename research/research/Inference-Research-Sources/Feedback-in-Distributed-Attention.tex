@@ -1,0 +1,438 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage{lmodern,array}
+\usepackage[T1]{fontenc}
+\usepackage[letterpaper,textwidth=6.15in,textheight=8.80in,centering,footskip=33pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,microtype,tikz}
+\usepackage[hidelinks,pdfencoding=auto]{hyperref}
+\hypersetup{pdftitle={Feedback in Distributed Attention},
+  pdfsubject={Communication, output projection, and resource allocation on trees}}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\DeclareMathOperator{\rank}{rank}
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\newcommand{\cC}{\mathcal C}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\bits}{\log_2}
+\newcommand{\dx}{\Delta_x}
+\newcommand{\ind}{\mathbf 1}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\papertitle}[2]{\href{#1}{\emph{#2}}}
+\setlength{\abovecaptionskip}{7pt}
+\setcounter{secnumdepth}{2}
+\setlength{\emergencystretch}{1.3em}
+\setlength{\floatsep}{12pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{15pt plus 3pt minus 4pt}
+\setlength{\intextsep}{14pt plus 2pt minus 3pt}
+\renewcommand{\topfraction}{.85}
+\renewcommand{\bottomfraction}{.72}
+\renewcommand{\textfraction}{.12}
+\renewcommand{\arraystretch}{1.10}
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\raggedbottom
+\pagestyle{plain}
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Feedback in Distributed Attention\par}
+\vspace{6pt}
+{\large Exact communication bounds and optimal head grouping on trees\par}
+\vspace{8pt}
+December 13, 2026
+\end{center}
+\begin{abstract}
+When context is split across devices, each site can send a partial output for every attention head. Alternatively, a small amount of feedback lets it combine heads before transmission. We determine the exact directional communication budgets for recovering a projected softmax output from independent local summaries under a bound on feedback. The converse allows arbitrary finite smooth interaction. Feasibility on a tree is equivalent to a family of nested head partitions, with costs determined by ranks of output projection blocks. A finite-field analogue allows arbitrary deterministic encoders. For independent requests we give a linear program for the optimal steady period in a specified link model, including a converse against joint coding under a directional price condition. In a constructed eight-head example the period falls from 132 to 115.5 service units. These are analytical costs.
+\end{abstract}
+
+\section{The decision}
+
+Consider a decoder whose cache is split across groups of devices. Each group has computed attention on its part of the context. The device responsible for the next operation needs the sum of the heads after output projection. Must every group send the full vector of each head to that device?
+
+Two facts govern the answer. Several heads may contribute to the same output subspace. Each head also has its own softmax denominator, which depends on all the context shards. A remote device can exploit shared output directions once it knows the relative scales of the heads it combines. Passing these scales in the opposite direction consumes bandwidth and introduces a dependency. The choice of which heads to combine depends on both algebra and placement.
+
+We seek an achievable protocol, a converse covering competing representations, and a cost model in which the result changes a decision. In particular, a separate optimum for each link may be impossible to implement. Theorem~\ref{thm:tree} characterizes the joint constraint. Theorem~\ref{thm:rate} uses it to choose a mix of plans. The results concern the interface \emph{after} local attention. They do not cover unrestricted changes to the preceding computation.
+
+\subsection{Related work}
+
+Tree Attention already treats global normalization and incorporates the output projection in its multihead formulation~\cite{tree}. Helix Parallelism exchanges partial results and log-sum-exp statistics, combines partial heads and applies a sharded output projection~\cite{helix}. These are important baselines. We claim no priority for sending normalization statistics, projecting locally or using a reduction tree.
+
+Interactive function computation and computation on directed trees have extensive precedents~\cite{ma,sefid}. Our real-valued converse is related to differential lower bounds for communication~\cite{luo}. The optimization uses the principal partition sequence for submodular functions~\cite{principal}. The results proposed here concern the simultaneous directional budgets for projected ratios, their realization by nested partitions and the resulting service optimization. Historical priority has not been established.
+
+\section{A precise interface}\label{sec:model}
+
+Fix one query, $H$ heads and a finite rooted tree. At node $v$, head $h$ has a positive mass $u_{vh}$ and a vector $x_{vh}\in\R^{d_h}$. For local indices $j$ with scores $s_{hj}$ and values $z_{hj}$, the usual summaries are
+\[
+ u_{vh}=\sum_{j\in v}\exp(s_{hj}),\qquad
+ x_{vh}=\sum_{j\in v}\exp(s_{hj})z_{hj}.
+\]
+Let $W_h:\R^{d_h}\to\R^D$ be the fixed output projection for head $h$. Only the root needs
+\begin{equation}\label{eq:target}
+ Y=\sum_{h=1}^H a_h W_h X_h,\qquad
+ X_h=\sum_v x_{vh},\qquad a_h=\left(\sum_v u_{vh}\right)^{-1}.
+\end{equation}
+A fixed bias can be added at the root. Put $S_h=\operatorname{im}W_h$, $r_0=\min_h\dim S_h>0$ and $n=\sum_h d_h$. Remove heads with zero contribution in advance.
+
+The summaries range over a product of nonempty open sets of their full dimensions. They initially reside only at their respective nodes. Parameters and fixed coordinate maps are public. Each message and final decoder is continuously differentiable in local data and earlier received messages on open neighborhoods of reached histories. The schedule and message order are finite, deterministic and fixed. We allow arbitrary rounds, nonlinear messages and exact real scalars. We count every transmitted coordinate. Packet length, silence and timing carry no extra information.
+
+Orient edges away from the root. A budget $(b_e,c_e)$ counts coordinates on edge $e$ sent down toward the child and up toward the parent, respectively. We call downward traffic feedback, without prescribing which party speaks first. The cost of making the query available, reading the cache, evaluating local attention and placing the weights is outside this interface.
+
+\subsection{When independence is plausible}
+
+Suppose at one node there are $T\ge H$ latent vectors $z_j\in\R^m$, scores $q_h^{\mathsf T}z_j+\beta_{hj}$ and values $V_h z_j$. If the matrix $Q$ of rows $q_h^{\mathsf T}$ has rank $H$ and each $V_h|_{\ker Q}$ is onto its head space, the summary image contains a nonempty open set. Choose logits whose exponentials form a positive matrix $M$ of row rank $H$. This is possible since $Q$ is onto. Varying the logits moves the masses independently. With logits fixed, perturbations in $\ker Q$ can realize arbitrary vectors $\sum_j M_{hj}\delta z_j$ in that kernel independently for each $h$ by a right inverse of $M$. Applying $V_h$ moves the numerators independently. The full Jacobian is therefore onto.
+
+This is a sufficient test. Tied scores, short shards, restricted values, shared prefixes and extra copies of the summaries can change the answer. A nominal tensor shape alone establishes no such rank property.
+
+\section{An exact communication region}\label{sec:tree}
+
+For a group $G$ define $f(G)=\dim\sum_{h\in G}S_h$, the column rank of the concatenated matrices. Put $f(\varnothing)=0$. For a partition $\mathcal P$ of the heads into nonempty groups write
+\[
+ R(\mathcal P)=\sum_{G\in\mathcal P}f(G),\qquad
+ F(k)=\min_{|\mathcal P|=k} R(\mathcal P).
+\]
+A partition refines another when every one of its groups lies inside a group of the other. Refinement cannot decrease $R$. Partitions on consecutive edges are \emph{nested} if the edge farther from the root uses a refinement, allowing equality. Different branches below the same parent may refine it differently.
+
+\begin{theorem}[Directional budgets]\label{thm:tree}
+If $b_e<r_0$ on every edge, exact recovery of~\eqref{eq:target} is possible within the budgets if and only if there are nested partitions $\mathcal P_e$ satisfying
+\begin{equation}\label{eq:budgets}
+ b_e\ \ge\ H-|\mathcal P_e|,\qquad
+ c_e\ \ge\ H+R(\mathcal P_e)
+ \qquad\text{on every edge.}
+\end{equation}
+On a single edge with $0\le b\le H-1$ and $b<r_0$ the least return width is $H+F(H-b)$.
+\end{theorem}
+
+\subsection{Achievability}
+
+First sum the $H$ masses upward, so the root knows every $a_h$. For each group $G$ on a downward edge choose a reference head $j(G)$ and send the $|G|-1$ ratios $a_h/a_{j(G)}$ for the other heads. A node can compute the ratios for each child by division, because the child's groups refine those it received.
+
+Finally the subtree below an edge returns, for each group $G$, the coordinates in a fixed basis of $\sum_{h\in G}S_h$ of
+\begin{equation}\label{eq:group}
+  \sum_{h\in G}\frac{a_h}{a_{j(G)}}W_h
+         \sum_{v\text{ in subtree}}x_{vh}.
+\end{equation}
+At an intermediate node, a child group $B\subseteq G$ is embedded in the larger span and multiplied by $a_{j(B)}/a_{j(G)}$. This ratio is known. Add the node's local contribution and send the result. The root restores the reference scales and adds its own terms. The three passes use exactly the right sides of~\eqref{eq:budgets}. Singleton groups need no feedback. Their vector coordinates may travel with their masses.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small]
+\foreach \x/\lab in {0/Root,4.9/Relay,9.8/Leaf}{
+ \node at (\x,1.75) {\lab};
+ \draw[black!45] (\x,1.47)--(\x,-1.18);}
+\foreach \x in {0,4.9}{
+ \draw[->,semithick] (\x+4.86,1)--(\x+.04,1);
+ \node[above] at (\x+2.45,1) {Four masses};
+ \draw[->,semithick] (\x+.04,0)--(\x+4.86,0);
+ \draw[->,semithick] (\x+4.86,-1)--(\x+.04,-1);}
+\node[above] at (2.45,0) {Two ratios};
+\node[above] at (7.35,0) {One ratio};
+\node[above] at (2.45,-1) {$ABC\mid D$};
+\node[above] at (7.35,-1) {$AB\mid C\mid D$};
+\end{tikzpicture}
+\caption{A feasible four-head protocol. A vertical bar separates groups. The relay can rescale and add the contributions from $AB$ and $C$ because it knows their relative normalization.}
+\label{fig:tree}
+\end{figure}
+
+
+\subsection{Why the groups must be compatible}
+
+The next lemma is purely linear algebra. It also holds over a finite field. For a subspace $Q\subseteq\mathbb F^H$ of dimension $k$ take a row basis matrix and let $q_h$ denote its columns. Define
+\[
+ \mathcal R(Q)=\rank[\,q_1\otimes W_1\ \cdots\ q_H\otimes W_H\,].
+\]
+This is the rank of the stack of the maps $x\mapsto\sum_h a_h W_h x_h$ as $a$ ranges over a basis of $Q$. Changing the basis preserves the rank.
+
+\begin{lemma}[Simultaneous grouping]\label{lem:flag}
+Suppose every $Q_e$ contains a vector with no zero coordinate, and $Q_e\subseteq Q_f$ whenever edge $f$ immediately follows edge $e$ away from the root. Then nested partitions exist with $|\mathcal P_e|=\dim Q_e$ and $R(\mathcal P_e)\le\mathcal R(Q_e)$ at every edge.
+\end{lemma}
+\begin{proof}
+At an edge leaving the root, choose an ordered basis among the columns $q_h$. Let $L_j$ be the span of the first $j$ basis columns, starting with $L_0=0$. Assign head $h$ to the first $j$ for which $q_h\in L_j$. All groups $G_j$ are nonempty. Projecting the columns of group $j$ modulo $L_{j-1}\otimes\mathbb F^D$ gives rank $f(G_j)$ since their first factors are nonzero multiples of the same vector in $L_j/L_{j-1}$. Earlier groups vanish in the quotient. Adding these increments proves the rank bound.
+
+For a child edge, the parent columns are images of the child columns under one linear map. Process the child columns in the order of the parent groups. No column of group $G_j$ can be spanned by columns from earlier groups, since that would also hold for its parent image. Extend the basis at each step with independent columns from $G_j$ until the span includes this entire group. Each child group formed by the first-containing-span rule therefore lies in one parent group. Repeat down the tree.
+\end{proof}
+
+\subsection{Converse for arbitrary smooth interaction}
+
+The following strengthening will allow a throughput bound without a hard feedback limit. It keeps track of how many normalization coordinates a large message in the opposite direction might save.
+
+\begin{lemma}\label{lem:slack}
+For any smooth protocol recovering~\eqref{eq:target} exactly, there are nested partitions and integers $0\le t_e\le H$ such that
+\begin{equation}\label{eq:slack}
+ b_e\ge H-|\mathcal P_e|+r_0 t_e,\qquad
+ c_e\ge H+R(\mathcal P_e)-t_e .
+\end{equation}
+\end{lemma}
+\begin{proof}
+Freeze the data at every node except the root. At the root use local coordinates
+\[
+ a_h=\left(\sum_v u_{vh}\right)^{-1},\qquad
+ z_h=-a_h^2 W_h X_h\in S_h .
+\]
+These vary over an open set in $\R^H\oplus\bigoplus_h S_h$. One may fix the root numerator components in the kernels of the $W_h$ and use a right inverse onto each image. The direct sum here uses separate copies of the spaces even if their images overlap.
+
+Let $g_e$ be the complete downward transcript on edge $e$ as a function of these root coordinates. Choose one common root point where every $g_e$ has locally constant derivative rank. This is possible by successively restricting to a nonempty open patch of maximal rank for each of finitely many maps. For each $e$ take the set of root points in this patch with the same $g_e$ as at the common point. Its linear span $L_e$ has codimension at most $b_e$, since the constant rank theorem gives a local level set of codimension at most $b_e$. Equal downward transcripts force identical behavior throughout the subtree for the frozen data. Hence these sets and their spans are nested by inclusion as one goes away from the root.
+
+Let $Q_e$ be the projection of $L_e$ onto its $a$ coordinates, $k_e=\dim Q_e$, and $Z_e=\{z:(0,z)\in L_e\}$. Rank and nullity give
+\begin{equation}\label{eq:codim}
+       b_e\ \ge\ H-k_e+\operatorname{codim}_{\oplus_h S_h} Z_e .
+\end{equation}
+The $Q_e$ satisfy Lemma~\ref{lem:flag} because the common point has all masses positive.
+
+Next vary just the child node's own numerators and masses. Treat the entire incoming transcript to its subtree as fixed while differentiating the subtree's upward transcript. The derivative $J_e$ has at most $c_e$ rows and is the same for all root points in the level set. A perturbation in $\ker J_e$ also gives zero first-order change in the actual interactive computation outside that subtree. Indeed, proceeding in message order, each earlier upward perturbation is zero, so the next downward perturbation is zero and the next upward one agrees with its frozen derivative. The root output must therefore have zero derivative in that direction.
+
+Consequently the row space of $J_e$ contains the rows of
+\begin{equation}\label{eq:derivative}
+ [\,a_1W_1\ \cdots\ a_HW_H\mid z_1\ \cdots\ z_H\,]
+\end{equation}
+for every root point on the level set, and by linearity for every $(a,z)\in L_e$. Projection onto the numerator coordinates has rank at least $\mathcal R(Q_e)$. In the kernel of that projection we also have the rows coming from $Z_e$. Their dimension is $H-t_e$, where
+\[
+ t_e=\dim\{\tau\in\R^H:\ \textstyle\sum_h\tau_h z_h=0
+                           \text{ for all }z\in Z_e\}.
+\]
+Choose pivot columns for a row basis of this last space. The equations determine the $t_e$ corresponding vectors $z_h$ from the others, losing at least $t_e r_0$ dimensions in the direct sum. Thus $\operatorname{codim}Z_e\ge t_e r_0$. Combine~\eqref{eq:codim}, the two row-space contributions and Lemma~\ref{lem:flag}.
+\end{proof}
+
+\begin{proof}[Completion of Theorem~\ref{thm:tree}]
+When $b_e<r_0$,~\eqref{eq:slack} forces $t_e=0$. The resulting inequalities are exactly~\eqref{eq:budgets}. The single-edge assertion follows from monotonicity of $F$, since merging groups cannot increase their total rank.
+\end{proof}
+
+The feedback condition matters. With enough bandwidth, the root can send its own mass and projected numerator for one head to the other site. That site can return the final head contribution, saving a return mass. The next section allows such competitors when the directional prices make the exchange uneconomical. Appendix~\ref{sec:finite} gives a separate proof for finite alphabets with no smoothness requirement.
+
+
+\section{Optimizing throughput on unequal links}\label{sec:lp}
+
+First suppose that each edge is one independent server. On edge $e$ each downward scalar takes $p_e>0$ time and each upward scalar $q_e>0$ time, with both directions sharing the server. We charge the total $p_e b_e+q_e c_e$. Different servers may operate concurrently. Local computation, memory capacity, startup and queuing outside the tree are excluded here. Section~\ref{sec:experiment} describes how to test these omissions.
+
+Consider a steady supply of independent queries with the same maps and rank structure. A period is elapsed time per completed query in the limit of a long run. Any fixed finite batch of queries may be encoded jointly, with its summaries available from the start. We allow enough buffering to pipeline successive batches. The objective is the infimum of achievable periods over such batch protocols. The assumption of independent open domains does not apply to successive dependent tokens from one request.
+
+\subsection{The lower convex envelope}
+
+For any two groups $A,B$, dimension of a sum and intersection gives
+\[
+ f(A)+f(B)\ge f(A\cup B)+f(A\cap B).
+\]
+The inequality holds because the intersection of the spans contains the span of the common heads. Thus $f$ is submodular. Let $(k_j,F_j)$, $j=0,\ldots,m$, be the vertices of the lower convex envelope of the points $(k,F(k))$, omitting collinear interior points. We have $k_0=1$, $k_m=H$, $F_j=F(k_j)$. For $j\ge1$ put $w_j=k_j-k_{j-1}$ and $\delta_j=F_j-F_{j-1}$.
+
+One can choose a nested sequence of minimizing partitions $\mathcal P^j$ at these vertices. To see this, choose at each vertex an interior supporting slope $\lambda$ for which the vertex minimizes $F(k)-\lambda k$ uniquely in $k$. If $P,Q$ minimize $R-\lambda|\cdot|$ and $R-\lambda'|\cdot|$ respectively with $\lambda<\lambda'$, let $B\in Q$ meet $t\ge2$ parts $A_i$ of $P$. Optimality against merging those parts gives
+\[
+ \sum_i f(A_i)-f(\cup_i A_i)\le\lambda(t-1).
+\]
+Replacing each $A_i$ by $A_i\cap B$ can only reduce the left side, by submodularity as each disjoint part grows. Splitting $B$ along those intersections would therefore strictly improve $Q$, a contradiction. Hence $Q$ refines $P$.
+
+The principal partition sequence computes the needed breakpoints and partitions in polynomial time given a rank oracle~\cite[Theorem 2.1]{principal}. A hard cardinality budget can fall between vertices. The following use of the envelope is exact because we can divide work among independent queries.
+
+\subsection{Linear program and implementation}
+
+For each edge let $x_{ej}$ denote the fraction of requests that advance at least to level $j$. Use the constraints
+\begin{equation}\label{eq:monotone}
+ 1\ge x_{e1}\ge\cdots\ge x_{em}\ge0,\qquad
+ x_{ej}\le x_{fj}\quad(f\text{ immediately below }e).
+\end{equation}
+The mean scalar counts $\bar b_e,\bar c_e$ and the period program are
+\begin{equation}\label{eq:LP}
+ \begin{aligned}
+ \bar b_e&=H-1-\sum_{j=1}^m w_j x_{ej},&
+ \bar c_e&=H+F_0+\sum_{j=1}^m\delta_j x_{ej},\\
+ T_*&=\min_{x,T} T\quad
+ \text{subject to~\eqref{eq:monotone} and }\quad
+ p_e\bar b_e+q_e\bar c_e\le T\quad \text{for all }e .
+ \end{aligned}
+\end{equation}
+
+\begin{theorem}[Steady period]\label{thm:rate}
+If $p_e r_0\ge q_e$ for each edge, the infimum steady period in this server model equals $T_*$. This holds for smooth interactive protocols, including joint encodings of any finite number of independent queries. A mixture of at most $1+m|E|$ nested plans suffices for the optimal mean loads, where $E$ is the edge set.
+\end{theorem}
+\begin{proof}
+First take one query. Lemma~\ref{lem:slack} supplies nested partitions whose canonical costs on each edge are no greater than the actual costs, since $t_e(p_e r_0-q_e)\ge0$. For a partition with $k$ parts put
+\[
+ x_{ej}=\min\{1,\max\{0,(k-k_{j-1})/w_j\}\}.
+\]
+This leaves its feedback unchanged and replaces its return rank by the lower convex envelope at $k$, which can only reduce service. Refinement down the tree implies~\eqref{eq:monotone}.
+
+Now treat a batch of $B$ queries as $BH$ heads with their projection matrices embedded in $B$ disjoint output coordinate blocks. The smallest head rank is unchanged. Apply Lemma~\ref{lem:slack} to the joint protocol. Split every resulting group by query index. This preserves the sum of the ranks, increases or preserves the number of groups and respects nesting. The separate plans obtained in this way have no greater aggregate service on any edge. Apply the preceding envelope construction to each and average. Each independent server must spend at least its assigned service time. This proves the lower bound even for joint coding.
+
+Conversely choose \emph{one} threshold $z$ uniformly in $(0,1)$ for all edges and levels. On edge $e$ take $\mathcal P^j$ at the largest $j$ with $x_{ej}\ge z$, or $\mathcal P^0$ if none. Equation~\eqref{eq:monotone} makes this a nested plan. The protocol of Section~\ref{sec:tree} attains the specified mean counts by averaging over $z$. The finitely many threshold intervals have the claimed support size. Their lengths specify deterministic mixture frequencies.
+
+For rational frequencies, form one batch in these proportions. Let $P$ be its largest server load. Give each message a fixed slot on its own server within a period of length $P$, without overlap on that server. Give each message an integer depth strictly increasing along its precedence constraints. Execute a message of depth $j$ for batch $i$ in its assigned slot in period $i+j$. Every predecessor finishes in an earlier period. The schedule needs finitely many live batches and attains one batch per period after filling. Rational approximation gives the infimum for general frequencies.
+\end{proof}
+
+The last step requires a message to occupy one server. Shared injection engines, simultaneous endpoint reservations, dependent arrivals or limited staging space require a new scheduling argument. For independent directional servers the same linear program with separate loads applies to mixtures of individually encoded queries under $b_e\le H-1<r_0$. The unrestricted joint-coding lower bound above uses the directional price condition.
+
+\paragraph{Computational size.}
+The program has at most $(H-1)|E|$ threshold variables. Computing every fixed-$k$ optimum can be a substantially different task. For example, give each head the output coordinates of the incident edges of a weighted graph, replicating a coordinate according to its positive integer weight. The sum of ranks is the total edge weight plus the weight cut by the partition. Prescribing $k$ recovers the minimum $k$-cut objective. The principal sequence avoids enumerating every partition when mixtures are allowed.
+
+
+\section{Three examples with exact checks}\label{sec:examples}
+
+Each example uses a chain with two links. Write $e_1$ for the edge nearest the root and $e_2$ for the edge nearest the leaf. In Examples II and III, each link is a separate server that time-shares its two directions. The given prices are synthetic. A lower period is better.
+
+\subsection{I. Why independent budgets can fail}
+
+Give heads $A,B,C,D$ independent coordinates for each incident edge of a graph with weights $AB=AC=BC=4$ and $AD=5$, all other weights zero. Each $W_h$ embeds its coordinates into the corresponding common edge blocks. For instance, $A$ and $D$ contribute to the same five output coordinates with independent inputs. Here $r_0=5$. The cost of any partition equals 17 plus the total weight crossing groups. Direct enumeration gives
+\[
+ (F(1),F(2),F(3),F(4))=(17,22,29,34).
+\]
+At feedback budgets $(b_1,b_2)=(2,1)$ the independent return minima would be $(26,33)$. The unique optimal parent partition is $ABC\mid D$, while the optimal child partition is $AD\mid B\mid C$. They are incompatible. If the first return is limited to 26, the second needs at least 34, attained by Figure~\ref{fig:tree}. If the second is limited to 33, the first needs at least 29. These exclusions cover the entire smooth protocol class of Theorem~\ref{thm:tree}.
+
+\subsection{II. A useful intermediate representation}
+
+Each of four heads now has eight common output coordinates, forty coordinates shared only with its partner in $AB$ or $CD$, and sixteen private coordinates. The three types of coordinates are disjoint. Each head has rank 64. For nonempty $G$,
+\[
+ f(G)=8+40\,\#\{\text{pairs touched by }G\}+16|G|.
+\]
+The near server has prices $(80,1)$ and the far server $(2,2)$. Table~\ref{tab:price} shows the best representation at each cardinality when the same partition is used on both edges.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact loads for Example II. The optimizer may also use different nested partitions on the two edges.}
+\label{tab:price}
+\vspace{4pt}\small
+\begin{tabular*}{.92\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Groups & $R$ & $b$ & $c$ & Near load & Far load\\
+\midrule
+$ABCD$        &152&3&156&396&318\\
+$AB\mid CD$   &160&2&164&324&332\\
+$AB\mid C\mid D$ &208&1&212&292&426\\
+$A\mid B\mid C\mid D$ &256&0&260&260&520\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Independent optimization suggests a period of 318 with four groups near the root and one at the leaf. It violates nesting. The best fixed per-query plan uses pairs on both edges, with period 332. If only one group or four groups are permitted on each edge, even their best feasible mixture has period $4740/13\simeq364.62$.
+
+Use four fully grouped queries and 39 paired queries per batch of 43. Both servers then require exactly 14,220 units. For any feasible plan with loads $L_1,L_2$,
+\[
+ 7L_1+36L_2\ge14220.
+\]
+To see this, fix the near cardinality. The far load is minimized at that same cardinality since the last column is increasing. Substitution of the four rows proves the inequality, which also holds on average. Thus the mixture attains $14220/43\simeq330.70$. The gain over the best fixed per-query plan is only $0.39\%$. The larger gain, about $9.3\%$ relative to mixing the endpoints, comes from admitting the intermediate representation.
+
+\subsection{III. When the best policy alternates between endpoints}
+
+Let $H=8$, $d_h=8$, $D=32$, and assume $f(G)=\min(32,8|G|)$, as for projection blocks in general position. The prices are $(17,1)$ and $(1,2)$. More generally, for equal width $d\le D$ with $f(G)=\min(D,d|G|)$, the increments of group cost decrease with group size. Moving a head from a smaller nonsingleton group into the largest one cannot increase cost. Repetition leaves one large group and $k-1$ singletons. Hence
+\begin{equation}\label{eq:generic}
+ F(k)=\min(Hd,D+(k-1)d),\qquad
+ c(b)=H+\min(Hd,D+(H-b-1)d).
+\end{equation}
+The formula for $c$ uses the conditions of Theorem~\ref{thm:tree}. In this example $c(b)=\min(72,96-8b)$ for $0\le b\le7$.
+
+Independent minimization gives an infeasible period of 87. The best fixed per-query plan uses four feedback scalars per edge and one group of five heads plus three singletons. The return width is 64. Both loads equal 132. For a direct check, a near budget below four forces the far feedback below four and the far load to at least 144. A near budget above four raises the near load above 132. These comparisons refer to the canonical counts after applying Lemma~\ref{lem:slack}.
+
+The lower convex envelope joins the endpoints. With all heads separate the loads are $(72,144)$. With one group they are $(159,87)$. For fractions $z_1\ge z_2$ of fully grouped work, the respective loads are bounded below by $72+87z_1$ and $144-57z_2$. Balance occurs at $z_1=z_2=1/2$, attained by alternating between the two representations on both edges. Each server needs 231 units per two requests. The period $115.5$ is $12.5\%$ below the best fixed period of 132. Alternation of the endpoints alone suffices here. Example II shows why this simplification is unsafe in general.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.102cm,y=.056cm,font=\footnotesize]
+\begin{scope}[shift={(-65,-75)}]
+ \foreach \yy in {90,105,120,135,150}{
+  \draw[black!22] (65,\yy)--(168,\yy);
+  \node[left] at (65,\yy){\yy};}
+ \draw (65,155)--(65,75)--(168,75);
+ \foreach \xx in {75,90,105,120,135,150,165}{
+  \draw (\xx,75)--(\xx,73.7) node[below]{\xx};}
+ \draw[densely dashed] (75,75)--(155,155);
+ \draw[thick] (72,144)--(159,87);
+ \foreach \xx/\yy in {72/144,89/145,106/146,123/147,132/132,141/117,150/102,159/87}{
+  \filldraw[fill=white] (\xx,\yy) circle[radius=2pt];}
+ \fill (115.5,115.5) circle[radius=2.5pt];
+ \node[anchor=east,fill=white,inner sep=1pt] at (112,112) {Optimal mixture};
+ \node[anchor=west] at (134,132) {Best fixed};
+ \node[anchor=west,fill=white,inner sep=1pt] at (73,134) {Separate};
+ \node[anchor=east] at (157,84) {Grouped};
+ \node[below] at (116.5,66) {Near link service per query};
+ \node[rotate=90] at (53,115) {Far link service per query};
+\end{scope}
+\end{tikzpicture}
+\caption{Service costs in Example III. Open circles show the best equal-cardinality choices for each common feedback count. The solid segment mixes the two endpoints. The dashed line denotes equal loads.}
+\label{fig:envelope}
+\end{figure}
+
+\paragraph{Reproduction.}
+The C11 program \texttt{attention\_check.c} enumerates the 15 four-head partitions and all 60 nested pairs. For Example III it uses the eight representatives proved optimal by~\eqref{eq:generic} and all 36 ordered cardinality pairs. Using integer arithmetic, it checks fixed plans, two-plan mixtures and supporting inequalities. Two plans suffice since a lower boundary point of a planar convex hull lies on a segment.
+
+
+\section{How to test the model on GPU clusters}\label{sec:experiment}
+
+The first experimental question is whether the interface admits any communication saving. The second is whether the change pays for the local work and synchronization it adds. No hardware runs enter this paper.
+
+\paragraph{Check the rank before scheduling.}
+If the column spaces of the $W_h$ form a direct sum, every grouping costs the same number of return coordinates. Under the low-feedback or directional price assumptions, send individual partials. This is a useful negative control for full-column-rank output projections. With more input coordinates than output dimensions, savings may become possible only after enough heads are combined. For $H=128$, $d=128$, $D=7168$, a shape taken from a public configuration~\cite{shape}, assume general position solely for the calculation. The first saving requires a group of 57 heads, hence 56 feedback coordinates. A group of 96 plus 32 singletons returns 11,264 value coordinates instead of 16,384 and uses 95 ratios. Both return 128 masses. The calculation makes no assertion about the actual weights or summary independence of that model.
+
+\paragraph{Account for precision, storage and startup.}
+At two bytes per value and four per mass or ratio, the preceding choice saves 10,240 return bytes and costs 380 feedback bytes per query. A remote dense block of 96 heads would occupy 168 MiB at two bytes per coefficient before any extra workspace. For one serial boundary let $B_u,B_d$ be sustained upward and downward bytes per second. Let $\Delta$ be the added exposed time for computation, startup and conversion after accounting for overlap. The change pays on the assumed path precisely when
+\[
+                 \Delta < 10240/B_u-380/B_d .
+\]
+For illustrative rates of 10 and 20 decimal GB/s the margin is $1.005\us$. This small margin makes a single dependent decode step an especially demanding test. A positive payload margin is insufficient evidence for a speedup.
+
+\paragraph{Include a competing protocol with fewer dependencies.}
+On two sites the root can send its local log masses for the entire group while the remote sends its own. Both can then compute the normalized weights. This uses one additional downward scalar per nonsingleton group over the ratio protocol but avoids waiting for a round trip. Compare both approaches with independent per-head reduction, fully projected reduction, and mixtures split by query. Include tiled projections and concurrent transmission of ungrouped heads. If a proposed policy wins only because the baseline was forced to serialize independent work, discard that comparison.
+
+\paragraph{Test the numerical representation.}
+Use max-shifted statistics or log-sum-exp for local masses. A ratio between two very different denominators can overflow. Keep log differences and apply common rescaling when forming a group. Track intermediate ranges, the precision of rescalings and basis maps, the deviation from a high-precision reference, and any downstream acceptance criterion. A truncated numerical rank is an approximation and must be evaluated separately from exact dimension. A failure of a conditioning or accuracy check removes the candidate.
+
+\paragraph{Calibrate the physical topology.}
+Measure each direction alone and with concurrent transfers on other links, then repeat during cache reads and matrix multiplies. Fit separate startup and bandwidth terms across message sizes. Retain the compound-server model only where simultaneous load measurements support it. A dual-socket path, a PCIe switch or a network interface can couple nominally distinct edges. Reprice the candidates with those constraints before comparing them. If an alternate route is permitted, the fixed-tree converse does not exclude it.
+
+\paragraph{Falsification.}
+Use independent randomized workload blocks with held-out context lengths, query counts and link pairings. Compare one dependent stream with a saturated pipeline and report inter-token latency separately from the steady completion interval. Log real message sizes, kernel times, temporary memory, data dependencies and end-to-end acceptance. Compare the best tested attainable schedule against a strong planner allowed the same placements and batching. Test the direct-sum negative control, the first group size predicted to save traffic, and the crossover where the saved service equals the extra exposed time. Repeatedly selecting a slower plan on held-out cases is evidence against the cost model, even when the dimension theorem is correct.
+
+\section{Discussion}
+
+The useful change of representation here is to send a coordinate vector for the sum of several projected heads once their relative normalizers are known. A child can always use finer groups than its parent. It may lack the relative scales needed to combine heads across different parent groups. The proof extracts a nested set of feasible groups even from a protocol that never names a group.
+
+The argument uses differential calculus, linear algebra and submodular optimization. It gives a concrete benchmark for applications of arithmetic tensor geometry. A stronger method could help by controlling approximate summaries at low precision, reducing the cost of finding good bases or treating circuits with cancellations outside this interface. Demonstrating that benefit requires a comparison with the achievable protocols and exact bounds here. No new arithmetic premise is needed for the present communication result.
+
+
+\appendix
+\section{A finite-field version with arbitrary messages}\label{sec:finite}
+
+Replace the reals in~\eqref{eq:target} by $\mathbb F_q$, take every mass and numerator coordinate free, and require correctness whenever all $H$ total masses are nonzero. This is a projected rational function over a finite field. It does not model exponentiation or rounding of GPU floating-point values. All ranks in this appendix are computed over the field.
+
+\begin{theorem}\label{thm:field}
+For $q>H+2|E|$, Lemma~\ref{lem:slack} and Theorem~\ref{thm:tree} hold for arbitrary deterministic interactive encoders with a fixed finite schedule, counting field symbols. In particular, when $b_e<r_0$, nonlinear encoders cannot improve on the nested protocol.
+\end{theorem}
+\begin{proof}
+Extend the protocol arbitrarily to invalid histories to give a deterministic transcript on all inputs. Sample all local coordinates independently and uniformly. At an edge, freeze all nodes except the root and the edge's child. Let $(u,y)$ denote the root masses and numerators, and $(v,x)$ those of the child. Absorb the fixed other masses into a vector $w$. Every complete transcript on the edge gives a rectangle $A\times B$ of possible root and child inputs: each side can test its own part of the transcript while treating received messages as prescribed. With one side fixed there are at most $q^{b_e}$ possible transcripts when the root varies, and at most $q^{c_e}$ when the child varies.
+
+Inside a rectangle let $Y_u$ and $X_v$ be its vector fibers over the masses, and consider only mass pairs for which the denominators are nonzero. Write $a(u,v)_h=(u_h+v_h+w_h)^{-1}$. For fixed $v$, let $Q_v$ be the span of $a(u,v)$ over compatible root masses appearing in the rectangle. Write $k_v=\dim Q_v$ and $R_v=\mathcal R(Q_v)$. There are at most $q^{k_v}$ such root masses by injectivity. Any two vectors in $X_v$ must give identical answers for every compatible root input. Their difference is therefore annihilated by the stacked value maps, giving $|X_v|\le q^{n-R_v}$.
+
+For fixed $u$ let $t_u$ be the affine dimension of $a(u,v)$ as $v$ ranges over compatible child masses in this rectangle. There are at most $q^{t_u}$ such masses. Choose $t_u$ independent differences from one reference coefficient vector. For each such difference, subtract the two outputs for a fixed choice of child vectors at the corresponding masses. At every $y\in Y_u$ the answers agree, since the root's data and transcript agree. This gives simultaneous affine constraints on $y$ with coefficient blocks equal to the differences multiplied headwise by $W_h$. Selecting $t_u$ pivot columns of the difference matrix gives rank at least $t_u r_0$, since these independent first factors separate the respective image spaces. Thus $|Y_u|\le q^{n-t_u r_0}$.
+
+At a valid sampled pair abbreviate $k=k_v$, $t=t_u$, $R=R_v$. The two inequalities
+\begin{equation}\label{eq:count}
+ b_e\ge H-k+t r_0,\qquad c_e\ge H-t+R
+\end{equation}
+each fail on valid inputs of unconditional probability at most $1/q$. To see the first, fix the child. Each transcript has at most $q^k$ compatible root masses, and for a failing $u$ at most $q^{n-b_e+H-k-1}$ numerator choices. Sum over at most $q^{b_e}$ transcripts and divide by $q^{n+H}$. For the second fix the root. Each transcript has at most $q^t$ compatible child masses and for a failing $v$ at most $q^{n-c_e+H-t-1}$ vector choices. Sum over at most $q^{c_e}$ transcripts and divide by the same total. These bounds survive averaging over all previously frozen data.
+
+The probability of an invalid global input is at most $H/q$. A union bound supplies one valid global point satisfying~\eqref{eq:count} on every edge. At this point the root alternatives for an edge are exactly the compatible alternatives preserving its transcript with all other data fixed. Preserving a parent transcript preserves every downstream transcript, so the corresponding $Q_v$ nest along each path. Apply Lemma~\ref{lem:flag} to obtain~\eqref{eq:slack}. The three-pass construction uses only field operations and divisions by nonzero scalars on the valid domain.
+\end{proof}
+
+The field-size condition is sufficient. In small alphabets, packing multiple nonzero ratios together can save a symbol. The theorem also makes no assertion of uniformity in an unbounded batch size for a fixed field.
+
+
+\clearpage
+\begin{thebibliography}{9}
+\small\setlength{\itemsep}{5pt}
+\bibitem{tree} V.~Shyam, J.~Pilault, E.~Shepperd, Q.~Anthony, and B.~Millidge.
+\papertitle{https://arxiv.org/abs/2408.04093}{Tree Attention: Topology-aware Decoding for Long-Context Attention on GPU Clusters}.
+arXiv:2408.04093, 2024. Algorithms 1--2 and Appendix C.
+\bibitem{helix} N.~Bhatia, A.~More, R.~Borkar, T.~Mitra, R.~Matas, R.~Zhao, M.~Golub, D.~Mudigere, B.~Pharris, and B.~Rouhani.
+\papertitle{https://arxiv.org/abs/2507.07120}{Helix Parallelism: Rethinking Sharding Strategies for Interactive Multi-Million-Token LLM Decoding}.
+arXiv:2507.07120, 2025. Section 2.
+\bibitem{ma} N.~Ma and P.~Ishwar.
+\papertitle{https://arxiv.org/abs/0801.0756}{Distributed Source Coding for Interactive Function Computation}. arXiv:0801.0756, 2008.
+\bibitem{sefid} M.~Sefidgaran and A.~Tchamkerten.
+\papertitle{https://arxiv.org/abs/1312.3631}{Distributed Function Computation Over a Rooted Directed Tree}. arXiv:1312.3631, 2013.
+\bibitem{luo} Z.-Q.~Luo and J.~N.~Tsitsiklis.
+\papertitle{https://www.mit.edu/~jnt/Papers/J047-93-luo-algebr.pdf}{On the Communication Complexity of Distributed Algebraic Computation}. Journal of the ACM, 1993.
+\bibitem{principal} K.~Chandrasekaran and W.~Wang.
+\papertitle{https://arxiv.org/abs/2305.01069}{Approximating Submodular $k$-Partition via Principal Partition Sequence}. arXiv:2305.01069, 2023. Theorem 2.1.
+\bibitem{shape} DeepSeek-AI.
+\papertitle{https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json}{DeepSeek-V3 model configuration}. Fields for hidden size, attention head count and value head dimension.
+\end{thebibliography}
+\end{document}

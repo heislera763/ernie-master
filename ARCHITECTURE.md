@@ -6,7 +6,7 @@
 
 ## 1. Hardware Ground Truth (Measured in Phase 0)
 
-All architectural choices are grounded in direct low-level CUDA measurements ([bench/](file:///home/alexander/src/ernie55-volta/bench/)):
+All architectural choices are grounded in direct low-level CUDA measurements ([`bench/`](bench/)):
 
 | Subsystem | Measured Performance | Source |
 |---|---|---|
@@ -56,7 +56,7 @@ Single C++20 process, **8 persistent NUMA-pinned worker threads** (one per GPU),
 
 ## 3. Exact ERNIE 5.5 Flash Mathematical Specification
 
-Every formula below is verified directly against the downloaded checkpoint (`/home/alexander/models/sglang/dealignai-ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4`) and reference SGLang implementation (`66a7891a2`):
+Every formula below is verified directly against the downloaded checkpoint ([`dealignai/ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4`](https://huggingface.co/dealignai/ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4)) and upstream reference implementation:
 
 ### 3.1 Core Dimensions & Layer Schedule
 - `vocab_size = 201216`, `hidden_size = 4096`, `num_hidden_layers = 43`, `hc_mult = 4`, `rms_norm_eps = 1e-6`, `hc_eps = 1e-6`, `hc_sinkhorn_iters = 20`, `hc_post_mult_value = 2.0`.
@@ -167,7 +167,7 @@ Every formula below is verified directly against the downloaded checkpoint (`/ho
 
 ---
 
-## 5. Directory Structure (`/home/alexander/src/ernie55-volta/`)
+## 5. Directory Structure (`ernie55-volta/`)
 
 ```
 ernie55-volta/

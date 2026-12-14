@@ -1,0 +1,689 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage{lmodern,array}
+\usepackage[T1]{fontenc}
+\usepackage[letterpaper,textwidth=6.15in,textheight=8.80in,centering,footskip=33pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,microtype,tikz}
+\usepackage[hidelinks,pdfencoding=auto]{hyperref}
+\hypersetup{pdftitle={Arithmetic Tensor Geometry as a Test for Inference Algorithms},
+  pdfsubject={A modular obstruction for three contraction orders}}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\DeclareMathOperator{\rank}{rank}
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\newcommand{\cC}{\mathcal C}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\bits}{\log_2}
+\newcommand{\dx}{\Delta_x}
+\newcommand{\ind}{\mathbf 1}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\papertitle}[2]{\href{#1}{\emph{#2}}}
+\setlength{\abovecaptionskip}{7pt}
+\setcounter{secnumdepth}{2}
+\setlength{\emergencystretch}{1.3em}
+\setlength{\floatsep}{12pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{15pt plus 3pt minus 4pt}
+\setlength{\intextsep}{14pt plus 2pt minus 3pt}
+\renewcommand{\topfraction}{.85}
+\renewcommand{\bottomfraction}{.72}
+\renewcommand{\textfraction}{.12}
+\renewcommand{\arraystretch}{1.10}
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\raggedbottom
+\pagestyle{plain}
+
+\newcommand{\F}{\mathbb F}
+\newcommand{\OO}{\mathcal O}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\im}{im}
+\DeclareMathOperator{\RN}{RN}
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Arithmetic Tensor Geometry as a Test\\[4pt] for Inference Algorithms\par}
+\vspace{8pt}
+{\large Three contraction orders for linear attention\par}
+\vspace{7pt}
+December 13, 2026
+\end{center}
+\begin{abstract}
+A proposed distributed algorithm can have enough capacity across every individual
+cut and still fail to compute its target. We study this distinction for the sum of a
+score path, a reversed path and a reusable summary in unnormalized linear attention.
+For coefficients on a dyadic grid we allow both small error and multiples of a fixed
+modulus. A theorem of arithmetic tensor geometry yields a necessary inequality
+in the tensor dimensions, branch widths and error budgets. Evaluating it requires
+only distances, logarithms and a short sum. At 4,096 tokens and feature width 512 it
+forces at least ten ordinary score channels where the other tests developed here
+give no positive bound. At width 4,096, under a different fixed-point scale, a
+grouped matrix contraction forces 128 channels where a displayed planar witness
+forces five. We give the proofs and a reproducible one-sided checker. The results
+concern representability within a specified family of algorithms. No inference
+throughput is estimated.
+\end{abstract}
+
+\section{What could a planner reject?}
+
+Suppose one device owns a query $q$ and the values $V$, while a second owns the
+keys $K$ and needs the output. The usual order sends $q$ to the second device,
+returns the token scores $Kq$ to the first, and sends the output back. If the return
+direction is slow, one might try to send many functions of $(q,V)$ forward, return
+only a few conventional scores, and use a small precomputed summary of $(K,V)$ to
+repair the answer. A traffic estimate can favor this proposal before anyone has
+specified functions that make it work.
+
+The question is whether \emph{any} such functions in a prescribed multilinear class
+can work. A negative answer removes a family of proposals before implementation.
+A positive answer would require a construction. We give necessary conditions and
+keep an explicit third outcome, unresolved.
+
+\paragraph{Main comparison.}
+Each row of Table~\ref{tab:main} allows $N=4096$ reversed channels, $d$ summary
+channels and relative coefficient error $1/256$. Both use 64 bits for a scaled
+coefficient residue. The allocation between fractional bits $b$ and the exponent
+$Q$ of the unscaled modulus differs. A bound of zero means that the indicated
+test supplies no positive lower bound. We compare particular tests. Whether
+another matrix argument reaches the first bound remains open here.
+
+\begin{center}
+\small
+\begin{tabular}{rrrrrr}
+\toprule
+Feature width $d$ & $b$ & $Q$ & Pinned cut & Planar witness & Grouped contraction\\
+\midrule
+512 & 2 & 62 & 0 & 10 & 0\\
+4096 & 7 & 57 & 0 & 5 & 128\\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\refstepcounter{table}\label{tab:main}Table \thetable. Certified lower bounds on the number $r$ of ordinary score channels.
+\end{center}
+
+
+\newpage
+\section{The computation and its arithmetic}
+
+Let $K,V\in\R^{N\times d}$ and $q,w\in\R^d$. The vector $w$ tests the output
+$V^\top Kq$. Its scalar response is the four-linear form
+\begin{equation}
+ Y(q,K,V,w)=\sum_{s=1}^N\sum_{i,j=1}^d q_i K_{si}V_{sj}w_j .
+ \label{eq:target}
+\end{equation}
+We use the same letter for a form and its array of coefficients. Three independent
+indices are copied between pairs of arguments. The pairs $qK,KV,Vw$ carry
+$i,s,j$, respectively. Thus $\norm{Y}_F^2=Nd^2$.
+
+\paragraph{Admissible algorithms.}
+Every lettered factor in the following display is an arbitrary fixed bilinear form
+of the two arguments shown. Widths are nonnegative integers. Zero factors are allowed.
+\begin{align}
+ Z&=U_r+R_t+S_h, \nonumber\\[-2pt]
+ U_r&=\sum_{\ell=1}^r A_\ell(q,K)B_\ell(V,w),\qquad
+ R_t=\sum_{\ell=1}^t C_\ell(q,V)D_\ell(K,w),\label{eq:orders}\\
+ S_h&=\sum_{\ell=1}^h P_\ell(q,w)M_\ell(K,V).\nonumber
+\end{align}
+The three widths bound matrix ranks across three different partitions. A single
+channel can contain dense local mixing. The reversed path changes which pairs
+interact. It does not assume an identity that swaps $K$ and $V$ in~\eqref{eq:target}.
+The summary scalars $M_\ell$ may be reused while $K,V$ remain fixed. We give
+preprocessing, local arithmetic and cancellation every advantage within this class.
+
+\paragraph{Accuracy contract.}
+For integers $b\ge0,\ Q\ge1$ and $0\le\varepsilon<1$, require
+\begin{equation}
+ Y=Z+G+E,\qquad Z\in2^{-b}\mathbb Z,\qquad G\in2^Q\mathbb Z,\qquad
+ \norm{E}_F\le\varepsilon\norm{Y}_F .
+ \label{eq:model}
+\end{equation}
+Membership is entrywise and applies to the \emph{combined} array $Z$. Separate
+factors may even have irrational coefficients. The shortest residual of each entry
+modulo $2^Q$ gives the least possible norm. After scaling by $2^b$ the modulus is
+$2^{b+Q}$. This describes an algebraic specification for fixed-point computation.
+The widths of intermediate packets, products and accumulators require separate proofs.
+
+Equivalently, evaluate all four arguments on coordinate vectors, subtract off the
+nearest allowed wraps, and normalize the sum of squared discrepancies by $Nd^2$.
+With independent random signs in all four arguments, orthogonality also gives
+$\E E(q,K,V,w)^2=\norm E_F^2$. The wrapped discrepancy is at most the absolute
+value of this residual since the inputs are integral. This gives an average guarantee
+on these probes. A small average on an arbitrary workload need not imply~\eqref{eq:model}.
+
+\paragraph{Relation to the earlier precision result.}
+The companion paper~\cite{previous} studies $t=0$, with real rounding or exact
+congruence over fractions with odd denominator. Equation~\eqref{eq:model} introduces
+simultaneous small and divisible errors on a dyadic grid. Neither the earlier
+floating-point thresholds nor its traffic counts automatically transfer.
+
+\newpage
+\section{Obtaining a finite test from arithmetic tensor geometry}
+
+A site represents an argument of a tensor. A label of size $a$ shared at a set $I$
+of sites means the tensor $\sum_{i=1}^a\bigotimes_{x\in I}e_i$ in standard bases.
+Independent labels multiply by tensor product, grouping factors at each site.
+Place sites at distinct points in the plane. Let $\Delta(I)$ be half the perimeter of
+their convex hull, with the length of a segment for two points and zero for one.
+Write $\Delta$ for this quantity on all the sites and take all logarithms in base two.
+For a product of labels, assign the weight
+\[
+ W=\sum_e \Delta(I_e)\log a_e .
+\]
+A pair label is often called a wire. Its weight is its length times $\log a_e$.
+Distances here are variables in a proof. Measuring PCIe or network latency and
+substituting those numbers for the distances would require a separate justification.
+
+The useful distinction is between a route that works across one partition and
+a single algorithm that must work across all of them. Lengths in a plane can
+charge several incompatible partitions in one inequality. The arithmetic theorem
+limits how much small residuals and modular cancellation can weaken that charge.
+
+\paragraph{Input from the preprint.}
+We use the existence of modular spectral planes, the theorem on modular
+approximation of shared labels and the rules for ordinary spectral evaluations
+in~\cite{atg}. We take these results as hypotheses from that preprint. The following
+calculation makes their use independent of an algorithm for evaluating a spectral
+functional on an arbitrary tensor.
+
+Suppose each summand $Z_j$ arises from a product of wires by applying a linear
+map at each site. Auxiliary sites can contract their factors to scalars. Let $W_j$
+be the weight of that product. A zero branch may be omitted. Define
+\begin{align}
+ B&=\Delta\log\left(\sum_j 2^{W_j/\Delta}\right),&
+ \chi_o&=\sum_e(\log a_e)\sum_{x\in I_e}\norm{x-o}_2-W,\label{eq:price}\\
+ \alpha&=\log(1+3\varepsilon),&
+ \beta&=\frac{b}{b+Q},\qquad \theta=1-\alpha-\beta .\nonumber
+\end{align}
+Here $o$ is any point. Put $H=-\sum_{u\in\{\theta,\alpha,\beta\}}u\log u$,
+counting repeated entries and using $0\log0=0$.
+
+\begin{proposition}[Planar exclusion]\label{pr:plane}
+For a product target $Y$ as above and $Z=\sum_j Z_j$, if $\theta>0$ then
+\eqref{eq:model} requires
+\begin{equation}
+ \mathcal M=\theta(W-B)-(\alpha+\beta)\chi_o-\Delta H\ \le\ 0.
+ \label{eq:margin}
+\end{equation}
+\end{proposition}
+\begin{proof}
+For each ordinary evaluation $P$ on the plane, restriction by local maps cannot
+increase $P$. It takes the value $W_j$ on the $j$th wire product. The quantity
+$2^{P/\Delta}$ is additive on direct sums. Summing by merging corresponding local
+blocks is a restriction of a direct sum. Hence $P(Z)\le B$, uniformly in $P$.
+Interior auxiliary sites do not change $\Delta$. The modular approximation theorem
+bounds $\theta(W-\sup_P P(Z))$ above by $(\alpha+\beta)\chi_o+\Delta H$,
+since any hub gives an upper bound on both excess terms. This proves the claim
+at the actual residual. For a larger error allowance, divide by $\theta$. The
+derivative of $H/\theta$ in $\alpha$ is
+$[-(1-\beta)\log\alpha-\beta\log\beta]/\theta^2\ge0$.
+The hub term is also nondecreasing. Endpoints follow by continuity.
+\end{proof}
+
+
+\newpage
+\section{A rectangle for the three contraction orders}
+
+Put $q=(0,-y), w=(0,y), V=(x,-y), K=(x,y)$ with $x,y>0$.
+Let $u=\log d,\ v=\log N,\ D=\sqrt{x^2+4y^2}$ and
+$f(z)=\sqrt{z^2+y^2}$. Put the hub at $(o,0)$. Use auxiliary sites
+$(l,0)$ and $(k,0)$ with $0\le l\le k\le x$ for the summary.
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,line width=.55pt,font=\small]
+\foreach \x/\lab in {0/{Target $Y$},3.91/{Reversed $R_t$},7.82/{Summary $S_h$}}{
+\begin{scope}[shift={(\x,0)}]
+\draw[thin,densely dotted,black!45] (0,0) rectangle (2.5,1.375);
+\foreach \a/\b/\p/\l in {0/0/left/q,0/1.375/left/w,2.5/0/right/V,2.5/1.375/right/K}{
+\fill (\a,\b) circle (1.45pt) node[\p] {$\l$};}
+\node at (1.25,-.52) {\lab};
+\end{scope}}
+\draw (0,0)--(2.5,1.375) node[pos=.73,above left=-1pt] {$d$};
+\draw (0,1.375)--(2.5,0) node[pos=.25,above] {$d$};
+\draw (2.5,0)--(2.5,1.375) node[midway,right] {$N$};
+\begin{scope}[shift={(3.91,0)}]
+\draw (0,0)--node[below] {$d$}(2.5,0)--node[right] {$t$}(2.5,1.375)--node[above] {$d$}(0,1.375);
+\end{scope}
+\begin{scope}[shift={(7.82,0)}]
+\draw (0,0)--(.39,.6875)--(0,1.375);
+\draw (2.5,0)--(2.29,.6875)--(2.5,1.375);
+\draw (.39,.6875)--node[above] {$h$}(2.29,.6875);
+\foreach \p in {.39,2.29}{\fill (\p,.6875) circle(1.7pt);}
+\node at (-.06,.69) {$d$};\node at (2.85,.69) {$Nd$};
+\end{scope}
+\end{tikzpicture}
+\par\smallskip
+\begin{minipage}{.97\linewidth}\small
+\refstepcounter{figure}\label{fig:rect}Figure \thefigure. The ordinary path replaces $N$ in the left panel by $r$.
+Crossing diagonals have no shared site. In the right panel both left spokes have
+size $d$ and both right spokes have size $Nd$. The interior dots contract the two
+families of bilinear forms.
+\end{minipage}
+\end{center}
+At the $K$ and $V$ sites, the coefficients of $A_\ell,B_\ell$ are unrestricted
+local maps from the adjacent feature and channel indices. This realizes the
+ordinary path. Reversing the two feature connections realizes $R_t$. For $S_h$ the
+auxiliary sites store all entries of $P_\ell,M_\ell$ and contract the common $\ell$.
+It follows that $\Delta=x+2y$ and
+\begin{align}
+ W&=2uD+2yv,& W_U&=2uD+2y\log r,\nonumber\\
+ W_R&=2ux+2y\log t,& W_S&=2uf(l)+2(u+v)f(x-k)+(k-l)\log h,
+ \label{eq:rect}\\
+ \chi_o&=2uf(o)+2(u+v)f(x-o)-W .\nonumber
+\end{align}
+Use positive-width terms only. Write $z_j=2^{(W_j-W)/\Delta}$ and set $z_j=0$
+for an absent branch. Then~\eqref{eq:margin} becomes
+\begin{equation}
+ (r/N)^{2y/\Delta}+z_R+z_S\ \ge\
+ C=2^{-\left((\alpha+\beta)\chi_o/\Delta+H\right)/\theta}.
+ \label{eq:cheap}
+\end{equation}
+One placement thus certifies $r\ge\lceil N(C-z_R-z_S)_+^{\Delta/(2y)}\rceil$,
+where $a_+=\max(a,0)$. Any finite list of placements may be tested.
+
+\paragraph{First witness.}
+Take $N=t=4096,\ d=h=512$, $(b,Q)=(2,62)$, $\varepsilon=1/256$ and
+$(x,y,o,l,k)=(40,11,35,6,38)$. For $r=9$, the left side of~\eqref{eq:cheap}
+is $0.7522691$ to within $10^{-7}$, while $C=0.7546240$ to the same tolerance.
+The unrounded lower bound is about $9.534$. The integer checker certifies
+$\mathcal M>0.2658$. All widths through nine fail.
+
+The placement matters. Holding the four arguments and hub fixed, put the two
+summary centers on the rectangle edges, $l=0$ and $k=40$. The margin drops to
+about $-16.35$. Moving them inward shortens the link carrying the summary,
+at the cost of slightly longer spokes. This changes the strength of the proof
+without modifying the proposed algorithm.
+
+\paragraph{Second witness.}
+Change $d=h$ to $4096$, $(b,Q)$ to $(7,57)$ and the placement to
+$(40,11,34,6,37)$. At $r=4$ the two sides are about $0.51497$ and $0.52150$.
+The certified margin exceeds $0.9852$. This gives $r\ge5$. We will improve it
+to $128$ by a different argument. Neither example proves that the first
+unexcluded integer is attainable.
+
+\newpage
+\section{What simpler tests can see}
+
+\subsection{An obstruction to improving the original two paths}
+
+For the real model with $G=0$, discard the grid and let $\gamma$ be the absolute
+Frobenius cosine of $Y$ with a nonzero $Z=U_r+S_h$. For $r\le N$ and $h\le d^2$,
+\begin{equation}
+ \gamma^2\le \min(1,r/N+h/d^2).
+ \label{eq:two}
+\end{equation}
+Indeed, identify $qw^\top$ with a matrix $X$. The target then sends $X$ to
+$I_N\otimes X$, and the summary vanishes on a subspace with an orthonormal
+basis $X_1,\ldots,X_{d^2-h}$, shrinking the kernel if necessary. Stack their images
+horizontally. The target stack has squared norm $N(d^2-h)$ and squared operator
+norm at most $d$, since $\sum_i X_iX_i^\top\preceq d I$ by completing the basis.
+The ordinary stack has column dimension at most $rd$. Best rank approximation
+therefore leaves squared error at least $N(d^2-h)-rd^2$~\cite{ey}. Optimize the
+scalar multiple of $Z$ to obtain~\eqref{eq:two}.
+
+The correlation theorem of~\cite{atg} and the direct-sum argument give the
+upper bound $\gamma^2\le z_U+z_S$. Keeping $r$ tokens alone attains squared
+cosine $r/N$. Keeping $h$ feature pairs alone attains $h/d^2$. Thus any uniform
+branch bounds used in this way obey $z_U\ge r/N$ and $z_S\ge h/d^2$ at
+\emph{every} placement. Searching more shapes cannot improve~\eqref{eq:two}
+by this argument. This conclusion is specific to pricing the two branches separately.
+
+\subsection{A cut after fixing one coordinate}
+
+For a product target whose flattening has rank $m$, the robust cut theorem
+of~\cite{atg} requires the corresponding rank of $Z$ to be at least $\rho m$, where
+\[
+ \rho=(1-\varepsilon^2)
+  \frac{Q-\log(1+\varepsilon/\sqrt{1-\varepsilon^2})}{Q+b}.
+\]
+Pin $q=e_i$ and keep only feature $i$ in $K$. These $d$ restrictions have disjoint
+coefficient supports and preserve all target energy together. Some $i$ has relative
+error at most $\varepsilon$. Across $V$ versus $(K_{:i},w)$ the target is a
+permutation matrix of order $Nd$. Each ordinary summand has rank at most $d$,
+each reversed summand at most one and each summary summand at most $N$. Thus
+\begin{equation}
+ rd+t+hN\ge \rho Nd. \label{eq:pin}
+\end{equation}
+For $N=t=4096,\ d=256,\ r=4,\ h=1,\ b=6,\ Q=32,\ \varepsilon=1/64$ the
+capacity is $9,216$ and the requirement exceeds $880,000$. The planar test also
+rejects this case. The short argument suffices. In both rows of Table~\ref{tab:main}
+the term $hN$ alone already reaches $Nd$, so this test gives no restriction.
+
+
+\newpage
+\subsection{Why separate cuts and line placements miss the examples}
+
+Fix $t=N$, $h=d$. The summary branch contains the product of a full rank
+$q,w$ matrix and a full rank $K,V$ matrix. Across each singleton cut it reaches
+the full target rank, and across $qK\mid Vw$ and $qV\mid Kw$ it reaches $Nd^2$.
+Only $qw\mid KV$ defeats that product. The reversed branch can realize the path
+of labels $qV, VK, Kw$ of sizes $d,N,d$. This path saturates the singleton
+ranks and reaches $d^2$ on $qw\mid KV$. This checks all seven cuts. Each test
+uses its own possible witness within one branch.
+
+On a line each wire length is the integral of its crossing indicator over threshold
+cuts. The log rank of a label product is the sum of crossing log dimensions.
+Among four ordered points at most one distinct split into two pairs occurs.
+If this split is $qw\mid KV$, the reversed path covers the target at every threshold.
+Otherwise the summary product does. Consequently, at least one branch has weight
+at least $W$ for any uniform wire bound on the line. This rules out a positive
+margin by the direct-sum test, even with additional wire centers.
+
+The same elementary \emph{rank caps} also survive independently restricting each
+of the three shared indices to a nonempty subset of sizes $p,m,s$, respectively.
+For the crossed cut $qV\mid Kw$, the target rank is $mps$ and the sum of the
+per-term summary caps is $hm\min(p,s)^2\ge mps$. Those caps also cover
+$qK\mid Vw$ and the singletons, since $h\ge\max(p,s)$. For $qw\mid KV$ a single
+ordinary term at one token has rank $ps$ if $r\ge1$. These statements concern
+the individual dimension tests. They make no assertion about simultaneous
+realizability or more general projections.
+
+\paragraph{A sparse correction.}
+Since $Y-G$ is integral, every nonzero entry of $E$ has magnitude at least $2^{-b}$.
+At most $M=\lfloor 2^{2b}\varepsilon^2Nd^2\rfloor$ entries are nonzero. Replacing
+them by $M$ simple tensors and applying exact congruence gives the weaker test at
+the first witness
+\[
+ \sum_j 2^{W_j/\Delta}+M\ \ge\ 2^{W/\Delta}.
+\]
+Here $M=262144$ already exceeds $2^{W/\Delta}\simeq186852$. This explains why
+one should charge for both errors together in this calculation.
+
+\section{A competing bound from grouped matrix contractions}
+
+The next argument uses ordinary linear algebra, a packing estimate and a determinant.
+It is independent of the spectral-plane theorem. It deliberately exploits the index
+pattern of~\eqref{eq:target}. The constants are chosen to permit a short verification.
+
+\begin{theorem}\label{thm:group}
+Suppose $d\ge256$, $\varepsilon\le1/256$, $L=11+\lceil\log_4 d\rceil$ and $Q>L$.
+For every positive divisor $g$ of $d$, condition~\eqref{eq:model} implies
+\begin{equation}
+ \frac{5(Q+b)}{Q-L}\left(\frac rN+\frac{t}{g^2N}\right)
+       +\frac{(Q+b)hg^2}{d^2}\ \ge\ 1 .
+ \label{eq:group}
+\end{equation}
+\end{theorem}
+
+\newpage
+\subsection{Grouping the probes and obtaining a rational subspace}
+
+Write $a=d/g$, $n=gdN$ and $B_0=Q+b$. Split the query coordinate as $(u,k)$
+with $1\le u\le g$, $1\le k\le a$. For a four-tensor $T$ and a $d\times d$
+probe matrix $X$ define the $n\times n$ matrix
+\begin{equation}
+ F_T(X)_{(u,\nu),(\kappa,c)}
+   =\sum_{j=1}^d\sum_{k=1}^a T_{(u,k),\kappa,\nu,j}\,X_{j,(k,c)} .
+ \label{eq:lift}
+\end{equation}
+Here $\nu,\kappa$ index the entries of $V,K$, respectively, and $1\le c\le g$.
+For $Y$ the only nonzero terms have $\kappa=(s,(u,k))$, $\nu=(s,j)$
+for a common token $s$. After permutations $F_Y(X)$ consists of $gN$ copies
+of $X$ on the diagonal.
+
+For a linear subspace $A$ of probes, let $k(A)$ be the dimension of the span of
+the columns of all $F_Z(X)$, $X\in A$, and let $s(A)$ denote its codimension
+in probe space, i.e.\ $d^2-\dim A$. There is a complex subspace $A$ satisfying
+\[
+ s(A)\le hg^2,\qquad k(A)\le rdg+ta .
+\]
+Indeed, for each summary factor impose the $g^2$ equations
+$\sum_{j,k}P_{\ell,(u,k),j}X_{j,(k,c)}=0$ for every $u,c$. Here $P_{\ell,(u,k),j}$ denotes the coefficient of the bilinear form
+$P_\ell$. The ordinary columns
+then lie in the span of the $rdg$ vectors indexed by $\ell,j,u$, formed from
+$B_\ell(V,e_j)$ in row group $u$. The reversed columns lie in the span of the
+$ta$ vectors indexed by $\ell,k$, whose $(u,\nu)$ entry is the coefficient of
+$C_\ell$ at $((u,k),\nu)$.
+
+For $\lambda>0$ minimize $k(A)+\lambda s(A)$ over complex subspaces. This is
+a weighted version of a matrix-space dimension problem~\cite{wong}. We give
+the descent argument since the factors in~\eqref{eq:orders} may be irrational.
+The span map preserves sums and sends intersections into intersections.
+Thus $k$ is submodular and $s$ is modular. A minimum exists because the two
+dimensions range over finite sets. Sums of minimizers minimize, so there is a
+unique largest minimizer. Every automorphism of $\mathbb C$ fixing $\mathbb Q$
+preserves this subspace since $Z$ is rational. Its reduced row echelon basis
+is therefore rational. Indeed, a nonrational algebraic entry has a distinct
+conjugate, and a transcendental entry can be moved by extending it to a
+transcendence basis and changing that basis. In either case the field embedding
+extends to the algebraic closure.
+
+Take $\lambda=n(Q-L)/(5d^2)$. If~\eqref{eq:group} fails, the displayed feasible
+cost is below $n(Q-L)/(5B_0)$. For the rational minimizing subspace $A$ we then have
+\begin{equation}
+ k(A)<\frac{n(Q-L)}{5B_0},\qquad s(A)<\frac{d^2}{B_0}.
+ \label{eq:small}
+\end{equation}
+In particular, a modular description of the quotient by $A$ needs fewer than
+$d^2$ bits. The next step finds two well separated probes with the same description.
+
+\newpage
+\subsection{Two probes with a common residue}
+
+Draw a matrix $H_0$ with independent centered Gaussian entries of standard deviation
+$128$ and round each entry to its nearest integer to obtain $X$. Entries remain
+independent and centered, with standard deviation at most $129$. The squared
+norm in~\eqref{eq:lift} sums over $g$ output column groups. Consequently
+\[
+ \E\norm{F_E(X)}_F^2\le g\,129^2\norm E_F^2
+                  \le g\,129^2\varepsilon^2 d^2 N .
+\]
+Call a draw good when $\norm{H_0}_F\le256d$ and
+$\norm{F_E(X)}_F\le258\varepsilon d\sqrt{gN}$. Markov's inequality on both squares
+gives probability at least $1/2$.
+
+To see why the factor $g$ occurs, for fixed $(u,\nu,\kappa,c)$ the variance is
+bounded by $129^2\sum_{j,k}|E_{(u,k),\kappa,\nu,j}|^2$. Summing over $u,\nu,\kappa$
+counts the original array once for every $c$. This factor is essential when
+comparing the residual to the singular values of the repeated target.
+
+The lattice $A\cap\mathbb Z^{d^2}$ is saturated since $A$ is a rational subspace.
+Its quotient in $\mathbb Z^{d^2}$ is free of rank $s(A)$. Sort good draws by
+the quotient coordinates of $X$ modulo $2^{B_0}$. By~\eqref{eq:small}, some
+class has probability greater than $2^{-d^2-1}$. Fix one good $H_0'$ in it
+with rounding $X'$. Put $p=\lceil d/5\rceil$.
+
+\begin{lemma}
+Some good draw in this class has $D_0=X-X'$ at Frobenius distance greater
+than $2.048d$ from the matrices of rank at most $p$.
+\end{lemma}
+\begin{proof}
+If a draw fails the distance test, $H_0-H_0'$ is within $3.048d$ of such a matrix
+by rounding, and has norm at most $512d$. The column space of the approximation
+is contained in a $p$-frame. The orthonormal $d\times p$ frames have a
+$1/400$-net in operator norm of size at most $801^{dp}$. Indeed, pack disjoint
+balls of radius $1/800$ around a maximal separated set in the ambient normed
+space and compare volumes inside radius $1+1/800$. Replacing the frame by
+its nearest net element raises the residual by at most $512d/400$, using the
+original frame coordinates of $H_0-H_0'$. The resulting distance is below
+$0.034\cdot128d$.
+
+For any fixed net frame, projection onto its orthogonal complement has
+$m=d(d-p)\ge0.796d^2$ independent Gaussian coordinates after an orthogonal
+change of basis, with a fixed shift. Bounding the density by its maximum and
+the ball volume by $(2\pi e/m)^{m/2}$ times its radius to power $m$ gives a
+union bound
+\[
+ 801^{0.204d^2}
+ \left(0.034\sqrt{e/0.796}\right)^{0.796d^2}
+   <2^{-1.20d^2}<2^{-d^2-1}.
+\]
+Here $e$ is Euler's number and $p/d\le0.204$ for $d\ge256$. Thus the class
+cannot consist entirely of draws failing the distance test.
+\end{proof}
+
+\newpage
+\subsection{A minor with incompatible bounds}
+
+By the repeated singular values of $F_Y(D_0)$, its distance from rank at most
+$pgN$ exceeds $2.048d\sqrt{gN}$~\cite{ey}. On the other hand
+\[
+ \norm{F_E(D_0)}_F\le516\varepsilon d\sqrt{gN}
+           \le 2.015625d\sqrt{gN}.
+\]
+Therefore $J=F_{Y-E}(D_0)$ has rank $m_0>pgN\ge n/5$. The two good-draw
+norm bounds and rounding give $\norm{D_0}_F\le513d$, so
+\[
+ \frac{\norm J_F}{\sqrt{m_0}}\le(513+2.016)\sqrt{5d}<2^L.
+\]
+A nonzero minor of order $m_0$ has absolute value below $2^{Lm_0}$ by the
+arithmetic--geometric mean inequality applied to its squared singular values.
+
+The common residue means $D_0=D_1+2^{B_0}D_2$ with $D_1\in A\cap\mathbb Z^{d^2}$
+and $D_2$ integral. Since $Y-E=Z+G$, the same matrix satisfies
+$J=F_Z(D_1)+2^Q J_2$ with $J_2$ integral. Its first term has rank at most $k(A)$
+and entries in $2^{-b}\mathbb Z$. Expand the minor in columns. Every nonzero
+term uses at most $k(A)$ columns from the first term, so the determinant is
+an integer multiple of $2^{Qm_0-B_0 k(A)}$. Its nonzero magnitude forces
+\[
+ k(A)>\frac{(Q-L)m_0}{B_0}>\frac{(Q-L)n}{5B_0}.
+\]
+This contradicts~\eqref{eq:small}, proving Theorem~\ref{thm:group}.\hfill$\square$
+
+\paragraph{Comparison at the two widths.}
+For $d=h=4096$, $b=7$, $Q=57$, $t=N=4096$, take $g=4$ and $L=17$.
+The condition reduces to
+\[
+ 8\left(\frac r{4096}+\frac1{16}\right)+\frac14\ge1,
+ \qquad\text{hence}\qquad r\ge128 .
+\]
+At $d=h=512$, $b=2$, $Q=62$, the second term in~\eqref{eq:group} is $g^2/8$.
+It is at least one for $g\ge3$. For $g=1,2$, $t=N$ alone makes the first
+term greater than one. Thus the grouped test leaves even $r=0$ open. The
+planar proof supplies a useful additional exclusion.
+
+\paragraph{Scope of the comparison.}
+The bound of ten separates the displayed geometric test from the stated
+comparators. Tighter packing constants, different groupings or a new contraction
+could close that gap. A proof of superiority over every elementary argument would
+require specifying a formal class of arguments. The exercise establishes no such
+separation. The grouped proof illustrates how an attempt to displace the geometric
+method can itself yield a stronger quantitative constraint.
+
+
+\newpage
+\section{Using the tests in a search}
+
+\paragraph{What is easy to automate.}
+Given $(N,d,r,t,h,b,Q,\varepsilon)$, apply~\eqref{eq:pin}, then~\eqref{eq:group}
+where applicable. Evaluate~\eqref{eq:rect} on a grid of rectangles, minimizing
+the hub and summary costs independently at each aspect ratio. One strictly
+positive margin suffices. A missed placement can cost a rejection. It cannot
+invalidate a verified witness.
+
+The accompanying C program evaluates these tests without constructing any tensor.
+It uses floating point to suggest coordinates and rational branch weights $p_j$
+only. For any such positive weights summing to one,
+\[
+ B\le\max_j\{ W_j+\Delta\log(1/p_j)\}.
+\]
+The program rounds this upper bound, $\chi_o$ and the error allowance outwards
+and rounds $W$ down. It bounds entropy by evaluating at upper error fractions
+when $\theta$ still dominates them, falling back to $\log 3$ otherwise. Square roots
+use integer bisection. Binary logarithms use directed repeated squaring. Only an
+integer inequality may issue an exclusion. The two rectangle witnesses are
+reproducible with the following arguments in the order printed below.
+\begin{center}
+\small
+\begin{tabular}{rrrrrrrrrrrrr}
+\toprule
+$N$&$d$&$r$&$t$&$h$&$b$&$Q$&$1/\varepsilon$&$x$&$y$&$o$&$l$&$k$\\
+\midrule
+4096&512&9&4096&512&2&62&256&40&11&35&6&38\\
+4096&4096&4&4096&4096&7&57&256&40&11&34&6&37\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The offline calculator reports all three bounds side by side. For example, keep
+the first placement and change $r$ from nine to ten. The planar test becomes
+inconclusive. Changing only the location of a proof site can also change the result.
+A rejection applies to the stated dimensions regardless of which rectangle found it.
+
+\paragraph{What remains difficult.}
+The proof uses a known product of independent shared indices and explicit
+linear restrictions realizing each branch. Finding those descriptions for an
+arbitrary fused kernel can be harder than evaluating the test. A trained model
+on a restricted set of inputs, a softmax denominator, an adaptive routing rule
+or a nonlinear codec changes the problem. Even when the tensor model applies,
+the grid on $Z$ must be justified. A floating-point format alone gives no such
+fixed-point contract. Loose wire bounds and large error budgets can erase the gap.
+
+\paragraph{Physical interpretation.}
+With the ownership pattern in Section~1, charge $d$ forward coordinates to send
+$q$, $r$ reverse scores, $d$ forward coordinates to return the ordinary contribution
+and $t$ forward scalars for the reversed path. Assume the summary already resides
+at the output owner. Under this specific uncoded schedule with $r>0$ and fixed
+payload $p$ bits per score, the first example requires at least $10p$ reverse bits
+and the second at least $128p$. If reverse capacity is $C_-$ bits per second, divide
+these numbers by $C_-$ for service-time floors. Encoding several scores jointly,
+moving $K$ or $V$, or changing placement requires a fresh accounting. In particular,
+$p$ is not implied by $Q+b$. No lower bound here converts channels into GPU
+instructions, memory transactions or elapsed time without an implementation model.
+
+\newpage
+\section{A falsifiable evaluation plan}
+
+The practical question is how much search the test eliminates for a fixed cost.
+Two kinds of validation should be kept separate.
+
+\paragraph{Algebraic controls.}
+Enumerate small dimensions and compare the checker with explicit coefficient
+arrays. Include $r=N$ with the other terms zero and $h=d^2$ with the other
+terms zero. Both realize the target exactly. Also include a nontrivial wrapped
+example. For even $N$, replace each diagonal token pair by the rank-one block
+\[
+ \begin{pmatrix}1&2^Q\\2^{-Q}&1\end{pmatrix}
+   =\begin{pmatrix}2^Q\\1\end{pmatrix}
+      \begin{pmatrix}2^{-Q}&1\end{pmatrix}.
+\]
+Use these coefficients between $(Kq)_s$ and $(Vw)_{s'}$. This realizes $r=N/2$,
+$t=h=0$, $b=Q$ with relative error $2^{-Q}/\sqrt{2}$ after removing the
+upper-right wrap. A false exclusion of any explicit construction invalidates
+the implementation or its stated hypotheses. This example does not guarantee
+a reduction in payload.
+
+\paragraph{Cluster study.}
+Generate candidates before applying any exclusion. Vary the number and sizes
+of fast local groups, forward and reverse bandwidths, shared uplinks, cache
+placement and the number of queries per summary refresh. Include ordinary
+scores, a full summary, context splitting and data relocation. Mark candidates
+outside the model separately. For in-scope candidates compare cuts alone, cuts
+with grouping, and all three tests on the same list. Record incremental eliminations,
+verification time, and how often the predicted best traffic plan changes.
+
+For surviving constructions, verify coefficient error and wrap conventions first.
+Measure physical bytes in each direction, memory traffic, products, setup cost,
+steady-state throughput and tail latency separately. Charge refresh traffic over
+its actual reuse window and count shared links only once per transfer on each
+link. Compare with the best measured legal baseline at equal output tolerance.
+If the geometric test removes no competitive candidates after simpler checks,
+its practical value for that workload is small. No cluster experiments were run.
+
+\begin{thebibliography}{9}
+\small
+\bibitem{previous}
+\emph{Precision and Data Movement in Linear Attention}. Companion manuscript,
+December 13, 2026, Sections 2 and 5--8.
+
+\bibitem{atg}
+OpenAI. \papertitle{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex}{Arithmetic tensor geometry}.
+Preprint dated December 9, 2026, December 11 source distribution.
+See \href{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex\#L457-L473}{\emph{Rank under a norm error and a divisible error}},
+\href{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex\#L1279}{\emph{Euclidean flats for modular comparison}},
+\href{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex\#L2030-L2064}{\emph{Modular approximation of shared labels}}
+and \href{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex\#L2380-L2390}{\emph{Correlation with shared labels}}.
+
+\bibitem{ey}
+C. Eckart and G. Young.
+\papertitle{https://doi.org/10.1007/BF02288367}{The approximation of one matrix by another of lower rank}.
+Psychometrika 1 (1936), 211--218.
+
+\bibitem{wong}
+G. Ivanyos, M. Karpinski, Y. Qiao and M. Santha.
+\papertitle{https://doi.org/10.1016/j.jcss.2015.04.006}{Generalized Wong sequences and their applications to Edmonds' problems}.
+Journal of Computer and System Sciences 81 (2015), 1373--1386.
+\end{thebibliography}
+\end{document}
+

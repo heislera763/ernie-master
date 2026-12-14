@@ -1,0 +1,173 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage{lmodern,array}
+\usepackage[T1]{fontenc}
+\usepackage[letterpaper,textwidth=6.15in,textheight=8.80in,centering,footskip=33pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,microtype,tikz}
+\usepackage[hidelinks,pdfencoding=auto]{hyperref}
+\hypersetup{pdftitle={Pricing Unequal Tensor Factorizations},
+  pdfsubject={Mixed matrix factorizations, arithmetic tensor geometry, and numerical cancellation}}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\DeclareMathOperator{\rank}{rank}
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\newcommand{\cC}{\mathcal C}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\bits}{\log_2}
+\newcommand{\dx}{\Delta_x}
+\newcommand{\ind}{\mathbf 1}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\papertitle}[2]{\href{#1}{\emph{#2}}}
+\setlength{\abovecaptionskip}{7pt}
+\setcounter{secnumdepth}{2}
+\setlength{\emergencystretch}{1.3em}
+\setlength{\floatsep}{12pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{15pt plus 3pt minus 4pt}
+\setlength{\intextsep}{14pt plus 2pt minus 3pt}
+\renewcommand{\topfraction}{.85}
+\renewcommand{\bottomfraction}{.72}
+\renewcommand{\textfraction}{.12}
+\renewcommand{\arraystretch}{1.10}
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\raggedbottom
+\pagestyle{plain}
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Pricing Unequal Tensor Factorizations\par}
+\vspace{7pt}
+{\large A technical note on \emph{The Geometry of Inference Revisited}\par}
+\vspace{7pt}
+December 13, 2026
+\end{center}
+
+\begin{abstract}
+A representation can divide work between branches with different costs per term. For a restricted two-branch approximation to transposition, the minimum dense evaluation cost has exponent $(5+\sqrt7)/2$ under the cited tensor results. The optimum uses unequal ranks. Requiring bounded cancellation raises the exponent to four by an elementary argument. This example separates the role of geometry in choosing an algebraic representation from the role of resource constraints in evaluating it.
+\end{abstract}
+
+\section{A problem in representation selection}
+
+Suppose a compiler exposes two kinds of linear operations on $X\in\R^{d\times d}$. The first takes a scalar projection and returns a multiple of a matrix. The second multiplies $X$ on both sides. Consider a sum
+\begin{equation}\label{eq:model}
+ \widehat P(X)=
+ \underbrace{\sum_{i=1}^r\langle A_i,X\rangle_F B_i}_{U(X)}
+ +\underbrace{\sum_{j=1}^s C_j X D_j^{\mathsf T}}_{V(X)}
+\end{equation}
+with dense $d$ by $d$ factors. The first branch has ordinary matrix rank at most $r$ after vectorization. The second is a sum of $s$ Kronecker products. Kronecker compression has been studied for transformer layers~\cite{kron}. We choose the transpose $P(X)=X^{\mathsf T}$ as a controlled example with known algebraic structure.
+
+The error criterion is $\|\widehat P-P\|_F\le\epsilon\|P\|_F$ for fixed $0\le\epsilon<1$. The norm is on the entire $d^2$ by $d^2$ coefficient matrix, with $\|P\|_F=d$. Equivalently this bounds relative root mean square output error for inputs with identity second moment after vectorization. A single input cannot certify this criterion.
+
+Charge each term its conventional dense evaluation cost, with factors prepared in advance. In units that suppress fixed constants the total charge is
+\begin{equation}\label{eq:price}
+             B_d(r,s)=d^2r+d^3s .
+\end{equation}
+This is an exact-arithmetic model with unit-cost scalars, separate evaluation and conventional matrix multiplication. It charges the full dense operations even if a factor happens to be sparse. An unrestricted implementation can transpose by reindexing or moving $d^2$ elements. The purpose of this example is to expose a decision within a restricted family.
+
+\begin{proposition}\label{prop:cost}
+Under the tensor results of~\cite{euclid,arith}, the minimum charge over all representations~\eqref{eq:model} meeting the error criterion is
+\[
+ \min B_d=d^{(5+\sqrt7)/2+o(1)} .
+\]
+If the two branches must have bounded cancellation in the sense of Section~\ref{sec:stable}, with a fixed bound at least one, the minimum is $\Theta(d^4)$.
+\end{proposition}
+
+\newpage
+\section{The tradeoff between the two ranks}\label{sec:curve}
+
+Let $a,b\ge0$ be upper exponents, so $r\le d^{a+o(1)}$ and $s\le d^{b+o(1)}$. We claim that any sequence meeting the error criterion must satisfy
+\begin{equation}\label{eq:front}
+                         a^2+b^2\ge4 .
+\end{equation}
+The target has coefficients $P_{ij,kl}=\mathbf 1\{i=l\}\mathbf 1\{j=k\}$. Its two equalities join opposite corners of a rectangle. The branches have ranks at most $r$ on $ij\mid kl$ and $s$ on $ik\mid jl$, respectively. Place the indices $i,j,k,l$ at $(c,h),(c,-h),(-c,h),(-c,-h)$, with $c,h>0$ and $c^2+h^2=1$.
+
+\begin{center}
+\begin{tikzpicture}[scale=.92,font=\small]
+\foreach \z in {0,4.6,9.2}{
+\begin{scope}[shift={(\z,0)}]
+ \draw[black!35] (-1.13,-.72) rectangle (1.13,.72);
+ \foreach \x/\y/\p/\w in {1.13/.72/i/west,1.13/-.72/j/west,-1.13/.72/k/east,-1.13/-.72/l/east}{
+ \fill (\x,\y) circle(1.55pt) node[anchor=\w,inner sep=3.5pt]{$\p$};}
+\end{scope}}
+\draw (-1.13,-.72)--(1.13,.72);
+\draw[white,line width=3.5pt] (-.19,.121)--(.19,-.121);
+\draw (-1.13,.72)--(1.13,-.72);
+\begin{scope}[shift={(4.6,0)}]
+\draw[very thick] (-.55,0)--(.55,0);
+\foreach \u in {-1,1}{
+ \draw (\u*1.13,.72)--(\u*.55,0)--(\u*1.13,-.72);
+ \filldraw[fill=white] (\u*.55,0) circle(2.2pt);}
+\end{scope}
+\begin{scope}[shift={(9.2,0)}]
+\draw[very thick] (0,-.34)--(0,.34);
+\foreach \u in {-1,1}{
+ \draw (-1.13,\u*.72)--(0,\u*.34)--(1.13,\u*.72);
+ \filldraw[fill=white] (0,\u*.34) circle(2.2pt);}
+\end{scope}
+\node at (0,-1.2) {Target $P$};
+\node at (4.6,-1.2) {Branch $U$, rank $r$};
+\node at (9.2,-1.2) {Branch $V$, rank $s$};
+\end{tikzpicture}
+\end{center}
+The planar price of the target is $4n$ for $n=\bits d$, since each diagonal has length two. The rectangle has half-perimeter $\Delta=2(c+h)$. The squared Frobenius cosine $F$ of $P$ and $\widehat P$ is at least $1-\epsilon^2$, by projecting $P$ onto the line spanned by $\widehat P$. The correlation theorem of~\cite{arith} bounds the supremum of compatible ordinary spectral prices from below by $4n-\Delta\bits(1/F)$. The loss is bounded as $d$ grows, even when the summands cancel.
+
+For the upper bound use the auxiliary centers of~\cite[Corollary 6.2]{euclid} in a rectangle. Put the two factors of the first branch at $(\pm t,0)$ and those of the second at $(0,\pm u)$, with $0<t<c$, $0<u<h$. Each factor connects to two external indices of dimension $d$. The internal bond has the assigned rank. The branch prices divided by $n$ are at most
+\[
+ f(t)=4\sqrt{(c-t)^2+h^2}+2at,\qquad
+ g(u)=4\sqrt{c^2+(h-u)^2}+2bu
+\]
+up to $o(1)$. The ordinary sum bound adds at most $\Delta$ to the larger unnormalized price. Zero branches may be dropped.
+
+If $a^2+b^2<4$, choose $c>a/2$ and $h>b/2$ on the unit circle. Both functions equal four at zero, with $f'(0)=2a-4c<0$ and $g'(0)=2b-4h<0$. Fixed small positive $t,u$ give a strict loss proportional to $n$, contradicting the bounded loss above. This proves~\eqref{eq:front}.
+
+Conversely, every positive boundary pair is attained in the exponent even for exact evaluation. In the shifted crossing theorem~\cite[Theorem 4.1]{euclid}, take both size parameters equal to one and shift $\delta=a^2-2=2-b^2$. The two alphabet sizes are $2^{m+o(m)}$. Taking $m=\lceil(1+\eta)\bits d\rceil$ for any fixed $\eta>0$ eventually permits restricting both alphabets to $d$. The ranks cannot increase. Letting $\eta\downarrow0$ gives the claimed exponents. The endpoints follow from a single unrestricted matrix factorization in the chosen partition.
+
+\paragraph{Comparison with a single matrix bound.}
+Fix $i=l$ and view $j,k$ as matrix indices. The target slice is the identity, and each approximate slice has rank at most $r+s$. The squared residual per slice is at least $\max\{0,d-r-s\}$ by the singular values of the identity. Summing over $d$ disjoint slices gives $r+s\ge(1-\epsilon^2)d$. This necessary condition admits $r=s=d$. The geometric bound excludes these widths for large $d$ even with a fixed relative error below one. The comparison concerns this particular test, without excluding other elementary proofs.
+
+\newpage
+\section{What the cost model selects}
+
+A charge $d^{\tau+o(1)}$ allows at most $a=\tau-2$ and $b=\tau-3$ when $\tau\ge3$. Below three, the second branch is unaffordable and the first alone needs rank of order $d^2$. The smallest exponent compatible with~\eqref{eq:front} thus satisfies
+\[
+ (\tau-2)^2+(\tau-3)^2=4,\qquad
+ \tau=\frac{5+\sqrt7}{2}\simeq3.823.
+\]
+The shifted construction achieves the charge. The table gives the leading powers of $d$. The balanced row imposes the same width on both branches and charges both accordingly.
+\begin{center}
+\small
+\begin{tabular*}{.94\linewidth}{@{\extracolsep{\fill}}lccc@{}}
+\toprule
+Representation & $a$ & $b$ & Charge exponent\\
+\midrule
+Equal widths & $\sqrt2$ & $\sqrt2$ & $3+\sqrt2\simeq4.414$\\
+First branch alone & $2$ & absent & $4$\\
+Unequal widths & $(1+\sqrt7)/2$ & $(\sqrt7-1)/2$ & $(5+\sqrt7)/2\simeq3.823$\\
+\bottomrule
+\end{tabular*}
+\end{center}
+At the optimum $r/s=d^{1+o(1)}$. Fixed multipliers on the charges can matter greatly at finite sizes, even though they disappear from these exponents.
+
+\section{The cancellation constraint}\label{sec:stable}
+
+Define $\kappa=(\|U\|_F^2+\|V\|_F^2)/\|\widehat P\|_F^2$ on the two coefficient tensors. Large $\kappa$ means that large branch outputs cancel on average over inputs with identity second moment. The target is a permutation matrix on either partition. The singular value bound in each partition and Cauchy--Schwarz yield
+\[
+ |\langle P,\widehat P\rangle|
+ \le\sqrt r\,\|U\|_F+\sqrt s\,\|V\|_F,\qquad
+ 1-\epsilon^2\le F\le\frac{(r+s)\kappa}{d^2}.
+\]
+Bounded $\kappa$ forces $r+s=\Omega(d^2)$, hence $B_d=\Omega(d^4)$. Taking $U=P$, $V=0$ attains this order with $\kappa=1$, completing Proposition~\ref{prop:cost}. At the geometric optimum $\kappa$ must grow at least as $d^{(3-\sqrt7)/2-o(1)}$. This is an obstruction to bounded branch energy. It does not quantify floating-point error by itself.
+
+For inference, a test would compare both factorizations and their sum at fixed error on held-out activations. Measure branch energy, peak storage, conversion time and exposed communication under the same placement options. Include direct reindexing for a transpose. A useful prediction must improve the choice among feasible implementations. Operator geometry alone cannot establish that outcome.
+
+\begin{thebibliography}{3}
+\small\setlength{\itemsep}{3pt}
+\bibitem{euclid} OpenAI. \papertitle{https://mathcommunity.github.io/oai-math-revised/papers/Euclidean-geometry-in-the-asymptotic-spectrum-of-tensors-November-24-2026/paper.pdf}{Euclidean Geometry in the Asymptotic Spectrum of Tensors}. Preprint, 2026. Theorem 4.1 and Corollary 6.2.
+\bibitem{arith} OpenAI. \papertitle{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex\#L2373-L2418}{Arithmetic Tensor Geometry}. Preprint, 2026. Correlation with shared labels.
+\bibitem{kron} M.~Tahaei et al. \papertitle{https://aclanthology.org/2022.naacl-main.154/}{KroneckerBERT: Significant Compression of Pre-trained Language Models Through Kronecker Decomposition and Knowledge Distillation}. NAACL, 2022.
+\end{thebibliography}
+\end{document}

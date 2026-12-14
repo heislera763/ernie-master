@@ -1,0 +1,2 @@
+Passed N=d=2, r=1, s=3 for p=1,...,8
+Passed N=d=3, r=2, s=7 for p=1,...,8

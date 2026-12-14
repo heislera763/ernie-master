@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Linear attention | Channel bounds</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f8f8f5;color:#192827;font:16px/1.45 system-ui,sans-serif}main{max-width:1024px;margin:36px auto;padding:0 24px}
+h1,h2,p{margin:0 0 12px}h1,h2{font-family:Georgia,serif;font-weight:normal;line-height:1.18}h1{font-size:clamp(27px,4vw,42px)}h2{font-size:23px}header{border-top:3px solid #23433e;padding:18px 0 12px}header p{max-width:825px}p{color:#425653}
+label{display:flex;flex-direction:column;font-size:14px;gap:5px}input,select{height:39px;width:100%;padding:5px 9px;color:#102725;border:1px solid #adb8b4;border-radius:3px;background:white;font:16px system-ui}input:focus,select:focus{outline:2px solid #35756c}fieldset{border:0;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 15px}
+.choose{display:flex;gap:15px;margin:0 0 15px}.choose label{flex:1}.choose label:first-child{flex:1.4}
+section{margin:25px 0;border-top:1px solid #b8c4bf;padding-top:20px}table{width:100%;border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}td,th{text-align:right;border-bottom:1px solid #d7ddda;padding:9px 3px}td:first-child,th:first-child{text-align:left}th{font-weight:550}
+small,.fine{font-size:14px;color:#4a5f5c}.decision{font-size:22px;font-weight:580;color:#833e22;line-height:1.35;margin:0 0 8px}.neutral{color:#254c47}.alert{color:#9b381f;font-weight:600;margin-top:15px}code{font-size:14px;overflow-wrap:anywhere}details{border-top:1px solid #b8c4bf;padding:12px 0;margin:18px 0}summary{cursor:pointer;font-weight:500;margin-bottom:8px}#rail{display:block;width:100%;max-width:660px;height:auto}b{font-weight:600}
+@media(max-width:670px){main{padding:0 16px;margin:20px auto}fieldset{grid-template-columns:repeat(2,minmax(0,1fr))}.choose{display:grid;gap:9px}table{font-size:13px}th,td{padding:8px 1px}.decision{font-size:19px}}
+</style>
+<main>
+<header><h1>How many scores must come back?</h1>
+<p>Test a proposed split of linear attention across ordinary scores, reversed scores and a reusable summary. Each test bounds the number of ordinary channels required under the paper’s mixed error model.</p></header>
+<div class="choose">
+<label>Example<select id="ex">
+<option value="0">512 features · geometric exclusion</option>
+<option value="1">4,096 features · grouped exclusion</option>
+<option value="2">256 features · coordinate test</option>
+<option value="3">Exact ordinary path</option>
+<option value="4">Wrapped token pairs</option>
+<option value="5">Custom inputs</option></select></label>
+<label>Placement for the planar test<select id="placement">
+<option value="0">Search rectangles</option><option value="1">First paper witness</option><option value="2">Second paper witness</option><option value="3">First witness with centers on edges</option></select></label></div>
+<fieldset aria-label="Algorithm and precision parameters">
+<label>Tokens N<input id="n" type="number" min="1" max="1048576"></label>
+<label>Feature width d<input id="d" type="number" min="1" max="1048576"></label>
+<label>Ordinary scores r<input id="r" type="number" min="0" max="1048576"></label>
+<label>Reversed scores t<input id="t" type="number" min="0" max="1048576"></label>
+<label>Summary size h<input id="h" type="number" min="0" max="1048576"></label>
+<label>Fractional bits b<input id="b" type="number" min="0" max="4096"></label>
+<label>Wrap exponent Q<input id="q" type="number" min="1" max="4096"></label>
+<label>Inverse error 1/ε<input id="e" type="number" min="2" max="1048576"></label>
+</fieldset>
+<div id="err" role="alert" class="alert"></div>
+<section id="out" aria-live="polite">
+<div id="decision" class="decision"></div><p id="why"></p>
+<table><thead><tr><th>Test</th><th>Lower bound on r</th><th>At proposed r</th></tr></thead>
+<tbody id="tab"></tbody></table>
+<p class="fine" style="margin-top:10px">Zero means that the test supplies no positive bound. An unresolved proposal may still be impossible. These counts do not by themselves fix payload sizes or throughput.</p>
+<section>
+<h2>What the plane sees</h2>
+<p id="detail"></p>
+<svg id="rail" viewBox="0 0 660 125" role="img" aria-label="Normalized branch sum compared with the minimum required by the planar inequality"></svg>
+<p class="fine" id="caption"></p>
+<small>To repeat the selected witness with the accompanying C program, run</small><br><code id="replay"></code>
+</section></section>
+<details><summary>Which algorithms does this cover?</summary>
+<p>For the output VᵀKq tested against w, the three paths have at most r terms of the form A(q,K)B(V,w), t of C(q,V)D(K,w) and h of P(q,w)M(K,V). Each factor is bilinear. Coefficients of the combined approximation lie on the 2<sup>−b</sup> grid. Multiples of 2<sup>Q</sup> may be discarded, and the remaining Frobenius error may be at most ε times the target norm. A scaled residue takes b + Q bits.</p>
+<p>This is a test on all coefficients of the unnormalized linear operation. It does not cover softmax, general lossy inference, or unrestricted codecs. A lower bound is conditional on the corresponding theorem in the paper. The grouped test is enabled for d ≥ 256, 1/ε ≥ 256 and Q &gt; 11 + ⌈log₄ d⌉.</p>
+<p>The search uses floating point to propose a rectangle. Integer bounds are used for the decisions. The diagram uses rounded values for illustration. The program runs locally without a connection.</p></details>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const presets=[[4096,512,9,4096,512,2,62,256],[4096,4096,127,4096,4096,7,57,256],[4096,256,4,4096,1,6,32,64],[4096,512,4096,0,0,2,62,256],[4096,512,2048,0,0,8,8,256]];
+const inputs=Array.from(document.querySelectorAll('input'));
+const S=1048576n,P=268435456n,up=(a,b)=>(a+b-1n)/b,min=(a,b)=>a<b?a:b,max=(a,b)=>a>b?a:b;
+const abslog=new Map();
+function logI(v,upper){
+ if(v<=0n)throw Error('Integer logarithm domain');
+ const key=2n*v+BigInt(upper); if(abslog.has(key))return abslog.get(key);
+ let unit=1n<<31n,m=v,w=31n*S;while(m<unit){m*=2n;w-=S}
+ for(let b=S/2n;b>0n;b/=2n){
+  if(m===2n*unit)return w+2n*b;
+  const t=m*m;let div=unit;if(t>=2n*unit*unit){w+=b;div*=2n}
+  m=upper?up(t,div):t/div;
+ }
+ if(upper && m>unit)w++;
+ abslog.set(key,w);return w;
+}
+const lo=x=>logI(x,false), hi=x=>logI(x,true);
+function dist(x,y,upper=true){
+ const t=(x*x+y*y)*S*S;let l=0n,h=1500n*S;
+ while(h-l>1n){let m=(l+h)/2n;if(m*m<=t)l=m;else h=m}
+ return upper&&l*l<t?l+1n:l;
+}
+const log=Math.log2,hyp=Math.hypot;
+function search([N,d,r,t,h,b,Q,E]){
+ let x=100,n=log(d),m=log(N),a=log(1+3/E),v=b/(Q+b),best=-Infinity,ans=[100,28,85,16,93];
+ for(let y=1;y<=100;y++){
+  let f=[],g=[],star=Infinity,cost=Infinity,o=0,l=0,k=0;
+  for(let i=0;i<=x;i++){
+   f[i]=2*n*hyp(i,y);g[i]=2*(n+m)*hyp(x-i,y);
+   if(f[i]+g[i]<star){star=f[i]+g[i];o=i}
+  }
+  const hh=log(Math.max(h,1));
+  for(let i=0;i<=x;i++)for(let j=i;j<=x;j++){
+   let z=f[i]+g[j]+(j-i)*hh;if(z<cost){cost=z;l=i;k=j}
+  }
+  const W=2*n*hyp(x,2*y)+2*y*m,D=x+2*y;
+  let sum=(r/N)**(2*y/D)+(t?2**((2*x*n+2*y*log(t)-W)/D):0)+(h?2**((cost-W)/D):0);
+  let score=-(1-a-v)*log(sum)-(a+v)*(star-W)/D;
+  if(score>best){best=score;ans=[x,y,o,l,k]}
+ }
+ return ans;
+}
+function certify(numbers,shape){
+ const [N,d,r,t,h,b,Q,E]=numbers.map(BigInt),[x,y,o,l,k]=shape.map(BigInt);
+ const B=b+Q,alpha=hi(E+3n)-lo(E),beta=up(b*S,B),theta=S-alpha-beta;
+ const H=theta<max(alpha,beta)?hi(3n):[theta,alpha,beta].reduce((s,a)=>s+(a?up(a*(20n*S-lo(a)),S):0n),0n);
+ const delta=x+2n*y, W=2n*(dist(x,2n*y,false)*lo(d)/S)+2n*y*lo(N);
+ const left=i=>2n*up(dist(i,y)*hi(d),S),right=i=>2n*up(dist(x-i,y)*(hi(N)+hi(d)),S);
+ const chi=left(o)+right(o)-W;
+ const rev=t?2n*x*hi(d)+2n*y*hi(t):0n,summ=h?left(l)+right(k)+(k-l)*hi(h):0n;
+ const wt=2n*up(dist(x,2n*y)*hi(d),S);
+ function test(z){
+  if(!z&&!t&&!h)return {reject:true};
+  let a=[z?wt+2n*y*hi(z):0n,rev,summ],act=[z,t,h],m=0n,j=0;
+  a.forEach((v,i)=>{if(act[i]&&v>=m){m=v;j=i}});
+  let rel=a.map((v,i)=>act[i]?2**(Number(v-m)/Number(S*delta)):0),sum=rel.reduce((a,b)=>a+b);
+  let p=[0n,0n,0n],rest=P;
+  for(let i=0;i<3;i++)if(act[i]&&i!==j){
+   p[i]=min(rest-3n,max(1n,BigInt(Math.floor(Number(P)*rel[i]/sum))));rest-=p[i]
+  }
+  p[j]=rest;
+  let cap=0n;for(let i=0;i<3;i++)if(act[i])cap=max(cap,a[i]+delta*(28n*S-lo(p[i])));
+  let gap=W-cap,M=theta*gap-(alpha+beta)*chi-S*delta*H;
+  return {reject:theta>0n&&gap>0n&&M>0n,margin:theta>0n?Number(M)/Number(S*S):null,
+   terms:a.map((v,i)=>act[i]?2**(Number(v-W)/Number(S*delta)):0),
+   C:theta>0n?2**(-Number((alpha+beta)*chi+S*delta*H)/Number(theta*delta*S)):null};
+ }
+ let low=-1n,high=N;
+ while(high-low>1n){let mid=(high+low)/2n;if(test(mid).reject)low=mid;else high=mid}
+ const here=test(r);
+ let planar=max(low+1n,here.reject?r+1n:0n);
+ const frac=(S-up(S,E*E))*((Q*S-hi(E+2n)+lo(E))/B)/S;
+ let pin=up(max(0n,up(frac*N*d,S)-t-h*N),d);
+ let L=11n;for(let j=1n;j<d;j*=4n)L++;
+ let group=0n,gBest=0n,enabled=d>=256n&&E>=256n&&Q>L;
+ if(enabled){
+  const tryG=g=>{
+   const rhs=(Q-L)*N*g*g*(d*d-B*h*g*g)-5n*B*t*d*d;
+   const req=up(max(0n,rhs),5n*B*g*g*d*d);
+   if(req>group){group=req;gBest=g}
+  };
+  for(let g=1n;g*g<=d;g++)if(d%g===0n){tryG(g);tryG(d/g)}
+ }
+ return {pin,planar,group,gBest,enabled,...here};
+}
+
+
+function paint(v){
+ const rail=el('rail'),cap=el('caption');rail.innerHTML='';
+ if(v.C===null||v.C<1e-10){rail.hidden=true;rail.style.display='none';cap.textContent='The error allowance is too large for a useful comparison on this rectangle.';return}
+ rail.hidden=false;rail.style.display='block';
+ let total=v.terms.reduce((a,b)=>a+b),scale=600/Math.max(total,v.C),mark=20+v.C*scale;
+ const colors=['#194d47','#588d85','#a1c8bc'];
+ let x=20,s='<g font-family="system-ui" font-size="17" fill="#243b36">';
+ v.terms.forEach((t,i)=>{let w=t*scale;s+='<rect x="'+x+'" y="39" width="'+w+'" height="29" fill="'+colors[i]+'"/>';x+=w});
+ s+='<path d="M'+mark+' 29v49" stroke="#9e4120" stroke-width="3"/><text x="'+mark+'" y="21" text-anchor="'+(mark>345?'end':'start')+'" fill="#813013">Required '+v.C.toFixed(5)+'</text>';
+ ['Ordinary','Reversed','Summary'].forEach((t,i)=>{s+='<rect x="'+(20+i*214)+'" y="94" width="13" height="13" fill="'+colors[i]+'"/><text x="'+(40+i*214)+'" y="106">'+t+' '+v.terms[i].toFixed(4)+'</text>'});
+ rail.innerHTML=s+'</g>';
+ cap.textContent='The three normalized contributions sum to approximately '+total.toFixed(5)+'. A sum below the requirement can rule out this split. The bar uses rounded values. The decision uses integer bounds.';
+}
+function render(){
+ let values=inputs.map(i=>i.valueAsNumber);
+ let invalid=inputs.some((i,j)=>!i.checkValidity()||!Number.isSafeInteger(values[j]))||!(values[2]+values[3]+values[4]);
+ el('out').hidden=invalid;el('err').textContent=invalid?'Enter whole numbers in the allowed ranges and at least one nonzero path.':'';
+ if(invalid)return;
+ let shape=[null,[40,11,35,6,38],[40,11,34,6,37],[40,11,35,0,40]][Number(el('placement').value)]||search(values);
+ const a=certify(values,shape),r=BigInt(values[2]),bound=max(a.pin,max(a.planar,a.group));
+ el('decision').className='decision'+(r<bound?'':' neutral');
+ el('decision').textContent=r<bound?'Excluded. At least '+bound+' ordinary channels are required.':'Unresolved. The strongest lower bound is '+bound+'.';
+ el('why').textContent='The proposal allows '+r+' ordinary channels. '+(r<bound?'Any smaller allowance also fails under the same assumptions.':'These checks give no construction or speed estimate.');
+ const rows=[['Pinned cut',a.pin],['Grouped contraction'+(a.gBest?' (g = '+a.gBest+')':''),a.enabled?a.group:null],['Planar geometry',a.planar]];
+ el('tab').innerHTML=rows.map(([name,z])=>'<tr><td>'+name+'</td><td>'+(z===null?'—':z)+'</td><td>'+(z===null?'Outside scope':r<z?'Excluded':'Unresolved')+'</td></tr>').join('');
+ el('detail').textContent='The rectangle is '+shape[0]+' by '+(2*shape[1])+'. '+(a.margin===null?'The error fractions exhaust the available bound.':'The verified lower bound on the margin rounds to '+a.margin.toFixed(6)+'. A strictly positive bound excludes the proposal.');
+ el('replay').textContent='./atgcheck '+[...values,...shape].join(' ');paint(a);
+}
+function setExample(){
+ let v=presets[+el('ex').value];if(!v)return;
+ inputs.forEach((e,i)=>e.value=v[i]);el('placement').value='0';render();
+}
+el('ex').onchange=setExample;
+el('placement').onchange=render;
+inputs.forEach(e=>e.oninput=()=>{el('ex').value='5';render()});setExample();
+</script></html>
+

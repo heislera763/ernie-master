@@ -35,7 +35,7 @@ void print_usage(const char* prog) {
         "  parity      Prefill logit dump & lab-sampled stochastic generation sanity check (DSpark on/off)\n"
         "  profile     CUDA-Graph batched decode scaling probe across B=1..64\n"
         "Options:\n"
-        "  --model <dir>          Checkpoint dir (default: /home/alexander/models/sglang/dealignai-ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4)\n"
+        "  --model <dir>          Checkpoint dir (default: ./models/ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4)\n"
         "  --served-model-name <S>Model ID advertised by /v1/models (default: ernie-5.5-flash-nvfp4)\n"
         "  --api-key <key>        Optional Bearer API key required for /v1/* endpoints\n"
         "  --host <ip>            Listen host (default: 0.0.0.0)\n"
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
 
     std::string mode = argv[1];
     std::string model_dir =
-        "/home/alexander/models/sglang/dealignai-ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4";
+        "./models/ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4";
     std::string served_model_name = "ernie-5.5-flash-nvfp4";
     std::string api_key;
     std::string host = "0.0.0.0";
@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
             "Dual-Quad NVLink 2.0 rings sustain 150 GB/s bidirectional bandwidth per GPU for parallel MoE "
             "and attention routing under paged KV continuous batching. ";
 
-        // Realistic long system rubric (~2048 tokens) modeling pi-reviewer / bulk API agent instructions!
+        // Realistic long system rubric (~2048 tokens) modeling bulk API / multi-agent instructions!
         std::string sys_rubric =
             "You are an automated metadata verification reviewer operating in bulk audit mode. "
             "Evaluate every submitted catalog entry strictly against the canonical schema, verifying release "

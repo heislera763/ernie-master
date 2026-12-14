@@ -1,0 +1,36 @@
+Checked 15 partitions on heads A, B, C, D.
+
+I. Incompatible independent budgets
+Minimum summed group ranks for k = 1 through 4    17 22 29 34
+Near reply <= 26 requires far reply >= 34. Attained by ABC|D then AB|C|D.
+Far reply <= 33 requires near reply >= 29.
+
+II. Two independent servers sharing both directions per edge
+Minimum summed group ranks for k = 1 through 4    152 160 208 256
+Plans   225 unrestricted, 60 nested, 3 nested endpoints
+Each bracket shows the near partition followed by the far partition.
+Independent relaxation (infeasible)    318    (318.000000 per query)
+    1 x [A|B|C|D, ABCD]  loads (260, 318)
+Best pure nested plan    332    (332.000000 per query)
+    1 x [AB|CD, AB|CD]  loads (324, 332)
+Best endpoint mixture    4740/13    (364.615385 per query)
+    10 x [ABCD, ABCD]  loads (396, 318)
+    3 x [A|B|C|D, A|B|C|D]  loads (260, 520)
+Best nested mixture    14220/43    (330.697674 per query)
+    4 x [ABCD, ABCD]  loads (396, 318)
+    39 x [AB|CD, AB|CD]  loads (324, 332)
+
+III. Eight equal-width heads with output dimension 32
+Cardinality pairs   64 unrestricted, 36 nested, 3 nested endpoints
+Independent relaxation (infeasible)    87    (87.000000 per query)
+    1 x [A|B|C|D|E|F|G|H, ABCDEFGH]  loads (72, 87)
+Best pure nested plan    132    (132.000000 per query)
+    1 x [ABCDE|F|G|H, ABCDE|F|G|H]  loads (132, 132)
+Best endpoint mixture    231/2    (115.500000 per query)
+    1 x [ABCDEFGH, ABCDEFGH]  loads (159, 87)
+    1 x [A|B|C|D|E|F|G|H, A|B|C|D|E|F|G|H]  loads (72, 144)
+Best nested mixture    231/2    (115.500000 per query)
+    1 x [ABCDEFGH, ABCDEFGH]  loads (159, 87)
+    1 x [A|B|C|D|E|F|G|H, A|B|C|D|E|F|G|H]  loads (72, 144)
+
+All exact checks passed.

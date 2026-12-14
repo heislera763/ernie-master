@@ -1,0 +1,5 @@
+default (all zero) cost = 4
+minimum cost = 3
+optimal assignments = 1
+orientation 0 1 0 0
+pay edge 1 (0,1) cost = 3

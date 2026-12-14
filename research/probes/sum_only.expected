@@ -1,0 +1,10 @@
+           x            y         true       direct   half-first
+    1.000000    -0.625000     0.375000     0.375000     0.375000
+   16.000000   -15.625000     0.375000     0.375000     0.375000
+  256.000000  -255.625000     0.375000     0.375000     0.375000
+ 4096.000000 -4095.625000     0.375000     0.375000     0.000000
+in-contract pairs = 2060478
+max direct error in ticks = 4
+max half-first error in ticks = 16368
+deliberate range violation (the receiver cannot infer the wrap)
+    8.000000     0.000000     8.000000    -8.000000    -8.000000

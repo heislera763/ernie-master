@@ -1,0 +1,13 @@
+Worst absolute errors are in units of tau/4. Passing limit is 4.
+p is the minimum tested significand length. Wire is bits per residue.
+L b  Lb      p err_p-1 err_p   wire   wrap
+1 5   5      8       8     4      6      4
+1 7   7     12       8     4      8      4
+1 9   9     16       8     4     10      4
+2 5  10     13       8     4     11      4
+2 7  14     19       8     4     15      4
+2 9  18     25       8     4     19      4
+Finite witness j=10 L=1 b=11 excludes P<21 (including ties)
+Finite witness j=18 L=2 b=10 excludes P<28 (including ties)
+Finite witness j=10 L=11 b=1 excludes P<11 (including ties)
+Last failing precision verified in 138 dyadic cases, including j=18 L=2 P=28

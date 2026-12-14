@@ -1,0 +1,8 @@
+# Vertex 0 is fixed. The other vertices represent two legal orientations each.
+# A conversion before a fork costs 3. Two separate mismatches cost 2 apiece.
+4 5
+0 1 0 3
+0 2 0 2
+2 1 1 2
+0 3 0 2
+3 1 1 2

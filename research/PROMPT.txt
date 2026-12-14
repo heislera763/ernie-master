@@ -1,0 +1,10 @@
+Read START-HERE.md and inspect the private engine's actual decode path. Use research/README.md for the ranked reading guide. Focus on these two papers first.
+
+1. The Geometry of Inference Revisited, pp. 12–15 and 21. Look for a transfer or layout conversion you can remove across a whole producer-to-consumer path. Check whether it actually delays the next token.
+2. Precision and Data Movement in Linear Attention, pp. 16–17, then pp. 7–11 if relevant. Look for a place where the engine rounds too early or transports more information than the consumer needs.
+
+If context is split across devices and one owner needs the projected result, move Feedback in Distributed Attention, p. 10, to the front. Test projection rank and the extra round trip before reading the proof.
+
+For a more speculative idea, read Arithmetic Tensor Geometry as a Test for Inference Algorithms, pp. 1–4 and 9–10. Find a representation that passes individual bandwidth checks but might fail a joint constraint. Apply the checker only if the exact algebra and error contract fit. Leave the two background notes for specific questions.
+
+Return the strongest code-specific ideas and one minimal experiment. For each idea cite a source symbol, the relevant paper section, one assumption that holds or fails, and a result that would kill the idea. Include an original idea if the code suggests one. Keep the review local and leave the engine unchanged on this first pass.

@@ -8,7 +8,7 @@ using namespace ernie55;
 
 int main() {
     const std::string model_dir =
-        "/home/alexander/models/sglang/dealignai-ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4";
+        "./models/ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4";
 
     DualQuadRuntime rt;
     rt.init(1024ULL * 1024 * 1024); // 1 GiB scratch arena per GPU

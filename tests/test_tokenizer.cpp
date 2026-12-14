@@ -10,7 +10,7 @@ using namespace ernie55;
 
 int main(int argc, char** argv) {
     std::string tok_path =
-        "/home/alexander/models/sglang/dealignai-ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4/tokenizer.json";
+        "./models/ERNIE-5.5-Flash-Preview-UNCENSORED-NVFP4/tokenizer.json";
     if (argc > 1) tok_path = argv[1];
 
     ErnieTokenizer tok;

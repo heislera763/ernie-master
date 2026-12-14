@@ -1,0 +1,24 @@
+Static shape and one-query costs
+Score channels                                                     256
+Summary channels                                                 15360
+Operand features used per token                                     64
+Separated variable products (or real scalar records)             80896
+Direct score products                                           131072
+Products after preparing the full summary                        16384
+Joint real coordinates at vanishing error                        77824
+
+Dyadic real construction with separately rounded outputs
+Exponent in delta=2^(-b*)                                           10
+Exact minimum significant bits at branch rounding                   29
+Sufficient residue bits per sender for sum only                     21
+
+Exact residue model with lifted operands and isolated consumers
+Denominator exponent                                                 8
+Ordinary score message in bits                                    8192
+Ordinary full summary in bits                                   262144
+Separate lifted K and V caches together in bits                1507328
+Separate canonical K and V caches together in bits             1048576
+Worst case score link in bits                                     6144
+Isolated summary in bits                                        344064
+
+Separate interfaces. Do not sum these rows as a runtime estimate.

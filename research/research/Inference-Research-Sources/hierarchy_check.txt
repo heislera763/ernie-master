@@ -1,0 +1,8 @@
+Passed N=6 d=9 r=3 s=77 L=2 delta=2^-2, 81 matrix units
+Passed N=6 d=10 r=2 s=99 L=2 delta=2^-3, 100 matrix units
+Passed N=4 d=8 r=2 s=63 L=3 delta=2^-2, 64 matrix units
+Passed N=6 d=12 r=3 s=135 L=2 delta=2^-4, 144 matrix units
+Passed N=6 d=9 r=3 s=77 L=2 delta=2^2, 81 matrix units
+Passed N=6 d=10 r=2 s=99 L=2 delta=2^3, 100 matrix units
+Passed N=4 d=8 r=2 s=63 L=3 delta=2^2, 64 matrix units
+Passed N=6 d=12 r=3 s=135 L=2 delta=2^4, 144 matrix units

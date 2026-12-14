@@ -1,0 +1,642 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage{lmodern,array}
+\usepackage[T1]{fontenc}
+\usepackage[letterpaper,textwidth=6.15in,textheight=8.80in,centering,footskip=33pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,microtype,tikz}
+\usepackage[hidelinks,pdfencoding=auto]{hyperref}
+\hypersetup{pdftitle={Precision and Data Movement in Linear Attention},
+  pdfsubject={Lower bounds on arithmetic, memory traffic and communication}}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\DeclareMathOperator{\rank}{rank}
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\newcommand{\cC}{\mathcal C}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\bits}{\log_2}
+\newcommand{\dx}{\Delta_x}
+\newcommand{\ind}{\mathbf 1}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\papertitle}[2]{\href{#1}{\emph{#2}}}
+\setlength{\abovecaptionskip}{7pt}
+\setcounter{secnumdepth}{2}
+\setlength{\emergencystretch}{1.3em}
+\setlength{\floatsep}{12pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{15pt plus 3pt minus 4pt}
+\setlength{\intextsep}{14pt plus 2pt minus 3pt}
+\renewcommand{\topfraction}{.85}
+\renewcommand{\bottomfraction}{.72}
+\renewcommand{\textfraction}{.12}
+\renewcommand{\arraystretch}{1.10}
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\raggedbottom
+\pagestyle{plain}
+
+\newcommand{\F}{\mathbb F}
+\newcommand{\OO}{\mathcal O}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\im}{im}
+\DeclareMathOperator{\RN}{RN}
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Precision and Data Movement in Linear Attention\par}
+\vspace{7pt}
+{\large Lower bounds for two contraction orders evaluated together\par}
+\vspace{9pt}
+December 13, 2026
+\end{center}
+
+\begin{abstract}
+A linear-attention layer can evaluate token scores online or retain a matrix summary. We ask when a factorization using fewer channels of both kinds saves physical resources. We prove sharp counts of variable multiplications and compulsory scalar reads for separated evaluation. At fixed summary rank, limiting cancellation can force an increase in both counts. With a shared smooth cache, we give a smaller sharp dimension bound. We then distinguish rounding, storage and transmission. For a family of widths indexed by an integer $J$, separate binary rounding to final absolute error $\eta$ needs $(1+1/J)\log_2(1/\eta)+O(1)$ significant bits. For a dyadic construction we give an exact finite threshold. A receiver using modular addition can remove the extra term from the scalar payload. In an exact residue model we obtain bit counts for reusable key and value records and a message carrying scores. At one boundary, halving the score count saves no bits on that link. These results depend on what the consumer must recover. They give no device timing prediction.
+\end{abstract}
+
+\section{The question and the baseline}
+
+Suppose a designer has halved the number of scores that cross an interconnect. Has the designer halved communication? The answer depends on the operations performed after the message arrives. A receiver that will multiply those scores by arbitrary values may need more information than a receiver that only adds two nearly cancelling scalars. This distinction also matters between fast and slow memory.
+
+We consider the unnormalized linear-attention output
+\[
+                 y=V^{\mathsf T}Kq,\qquad K,V\in\mathbb F^{N\times d},
+                 \quad q\in\mathbb F^d .
+\]
+The two standard orders of evaluation~\cite{linear} use $2Nd$ variable multiplications per query on stored $K,V$, or $d^2$ after preparing $K^{\mathsf T}V$. The latter preparation costs $Nd^2$ products by ordinary multiplication. These counts omit addition and data layout. The entire analysis concerns this numerator. It excludes softmax, normalization, gating, model quality and the evolution of recurrent states.
+
+\paragraph{Contribution.}
+We extend the precision bounds of the companion study~\cite{prior}. We derive the needed support inequalities here. Sections~\ref{sec:work} and~\ref{sec:state} count products, reads and reusable state. Sections~\ref{sec:round} and~\ref{sec:code} treat a rounded output and a distributed sum. Sections~\ref{sec:mod} and~\ref{sec:sum} count exact finite messages. The hypotheses change at each interface. Table~\ref{tab:interfaces} summarizes what an implementation has to preserve.
+
+\begin{table}[htbp]
+\centering
+\caption{The quantities being priced. Counts on alternative paths cannot all be added to one execution.}
+\label{tab:interfaces}
+\vspace{3pt}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+Location & Consumer requirement & Unit\\
+\midrule
+Online evaluation & Separate contraction stages & Variable products\\
+Slow memory & Retrieve distinct scalar records & Scalar reads\\
+Joint cache & Recover both operand projections and summary & Real dimensions\\
+Rounding & Round each branch before addition & Significant bits\\
+Final link & Estimate the sum from two scalar messages & Bits per sender\\
+Score link & Apply future arbitrary values to the scores & Bits per query\\
+Reusable operands & Support future queries and opposing operands & Bits per cache\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Relation to prior work.}
+Rank has long been used to bound communication in bilinear algorithms~\cite{sol,ju}. Numerical growth provides a separate criterion for bilinear computation~\cite{dai}. Practical systems already exploit the choice between state updates and buffering keys and values~\cite{buffer}. Our question is how much growth an imposed pair of widths forces and whether that growth survives a particular interface. The comparison of norm error and divisibility was motivated by arithmetic tensor geometry~\cite{atg}. The proofs use singular values, elementary divisors and counting. We make no claim of historical priority.
+
+\section{Representation and its two supports}\label{sec:support}
+
+Let $k,v$ be the token-major vectorizations of $K,V$. For a test vector $w$, put $X=qw^{\mathsf T}$. Then $w^{\mathsf T}y=k^{\mathsf T}T(X)v$, where $T(X)=I_N\otimes X$. With $M_d$ the space of $d$ by $d$ matrices, write
+\begin{equation}\label{eq:model}
+ \widehat T=U+S,\qquad U(X)=\sum_{i=1}^r A_i X B_i^{\mathsf T},
+ \qquad S:M_d\to M_{Nd},\qquad h=\rank S.
+\end{equation}
+The matrices $A_i,B_i$ have size $Nd$ by $d$. The score branch evaluates $(k^{\mathsf T}A_i q)_i$ and combines them with $B_i^{\mathsf T}v$. The summary branch stores $h$ bilinear forms of $k,v$ and combines them with $q$. All maps are fixed before the data arrive. We assume $1\le r<N$ and $h<d^2$, unless comparing with a pure route. Exact equality over a field is impossible in these widths. For nonzero $X\in\ker S$, the target has rank $N\rank X$ while $U(X)$ has rank at most $r\rank X$.
+
+The two dimensions relevant to online evaluation are
+\begin{equation}\label{eq:a}
+ a=\dim\sum_X\im U(X),\qquad
+ c=\dim\sum_X\im U(X)^{\mathsf T}.
+\end{equation}
+These are the dimensions of the key and value subspaces used by $U$. Each is at most $rd$. Write $\ell=d^2-h$. We use $g=N/r$ when this ratio is an integer.
+
+\subsection{Two arithmetic models}
+
+Over the reals let $E=T-U-S$ and use Frobenius norms on matrix spaces. Define
+\[
+ \epsilon=\|E\|_{\rm HS}/(\sqrt N d), \qquad u=\|U\|_{\rm op}/\sqrt N.
+\]
+The Hilbert--Schmidt norm is the Euclidean norm of the coefficient array. The operator norm measures amplification on a unit Frobenius input. Over the rationals use $\OO=\mathbb Z_{(2)}$, the ring of fractions with odd denominator. For positive integers $p,b$ impose coefficientwise
+\begin{equation}\label{eq:grid}
+ T-U-S\in2^p\OO,\qquad 2^bU,\,2^bS\in\OO .
+\end{equation}
+This means correctness modulo $2^p$ with at most $b$ binary denominator bits in each branch. The two branches can be evaluated at common scale $2^b$ modulo $2^{p+b}$. This model does not describe floating-point rounding.
+
+For integers $t\ge0$ write $f(t)=\lfloor rt/N\rfloor$, and let $f^i$ denote iteration. Define
+\begin{equation}\label{eq:depth}
+              J=\max\{j\ge0:f^j(d)^2\ge\ell\}.
+\end{equation}
+
+\begin{lemma}[Support bound]\label{lem:bounds}
+Let $L\ge1$. In the residue model take $(L-1)b<p$. In the real model consider fixed dimensions with $\epsilon(1+u)^{L-1}\to0$. Then, in the real case eventually,
+\begin{equation}\label{eq:frontier}
+  \ell\le f^{L-1}(\lfloor a/N\rfloor)\,
+             f^{L-1}(\lfloor c/N\rfloor).
+\end{equation}
+In particular $L\le J$. For integer $g=N/r$,
+\begin{equation}\label{eq:product}
+               ac\ge N^2 g^{2(L-1)}\ell .
+\end{equation}
+At fixed widths with $J\ge1$ and $\epsilon\to0$, one needs $u=\Omega(\epsilon^{-1/J})$. For $J=0$ vanishing error is impossible.
+\end{lemma}
+
+\begin{proof}
+Choose a basis $X_i$ of $\ker S$ and form both horizontal stacks $M=[X_1\ \cdots\ X_\ell]$ and $M'=[X_1^{\mathsf T}\ \cdots\ X_\ell^{\mathsf T}]$. The target on the first stack is $I_N\otimes M$ up to permutation. Its score approximation has rank at most $a$. For the other stack the corresponding bound is $c$.
+
+In the real case take an orthonormal basis. Write $e_t(M)$ for the Frobenius distance to rank at most $t$. In the target each singular value is repeated $N$ times. After retaining $a$ singular values at least one copy of each beyond $\lfloor a/N\rfloor$ remains. Hence $e_{\lfloor a/N\rfloor}(M)\le\sqrt N d\epsilon$. The best rank-$t$ truncation of $M$ has blocks with a common column space of dimension at most $t$. Applying $U$ to those blocks gives a stack of rank at most $rt$. The triangle inequality gives
+\begin{equation}\label{eq:real}
+         e_{f(t)}(M)\le\sqrt N(d\epsilon+u e_t(M)).
+\end{equation}
+The same holds for $M'$. After $L-1$ more truncations both tails tend to zero. Project onto the retained column and row spaces. For an orthonormal family the captured squared norm is at most the product of the retained dimensions. The loss is bounded by the sum of the two squared tails. This proves~\eqref{eq:frontier} by integrality. Starting instead at $t=d$ with zero tail, after $J+1$ truncations the same argument gives
+\[
+ 1\le\ell-f^{J+1}(d)^2
+ \le 2Nd^2\epsilon^2\left(\sum_{j=0}^J(\sqrt N u)^j\right)^2 ,
+\]
+which proves the real amplification assertion.
+
+In the residue model use an integral kernel basis independent modulo two, obtained by diagonalizing the equations for $S$ after clearing denominators. For an integral matrix $M$ let $\sigma_k(M)$ count its Smith exponents strictly below $k$. To diagonalize, choose an entry of smallest valuation, remove its odd unit, eliminate its row and column and repeat. In these coordinates discarding exponents at least $k$ gives the minimum rational rank among integral representatives modulo $2^k$. Indeed, on the retained square block divide the respective rows by their diagonal powers. Any congruent representative then reduces to the identity modulo two.
+
+For $1\le k\le p$, first use the original score stack, then truncate the input stack modulo $2^{k+b}$. The latter truncation can change the score stack only by a multiple of $2^k$. The two rank bounds give
+\begin{equation}\label{eq:smith}
+       N\sigma_k(M)\le\min\{a,\,r\sigma_{k+b}(M)\}.
+\end{equation}
+The transpose version uses $c$. Start with $k=1+(L-1)b\le p$ and work backward to $k=1$. Now $\ell\le\sigma_1(M)\sigma_1(M')$ since the reduced basis lies in the product of its joint column and row spaces. This proves~\eqref{eq:frontier}. Finally $a,c\le rd$ gives $L\le J$, and $f(t)=\lfloor t/g\rfloor$ gives~\eqref{eq:product}.
+\end{proof}
+
+The original precision bound~\cite{prior} follows by forgetting $a$ and $c$. Retaining them is what converts a restriction on cancellation into a restriction on the use of the operands.
+
+\section{Products and compulsory reads}\label{sec:work}
+
+Fix a cache and a new query. Use three bilinear stages. The first multiplies linear forms of the keys by linear forms of the query to produce scores. The second combines the scores with linear forms of the values. The third multiplies precomputed summary coordinates by query forms. Each stage permits arbitrary linear pre- and postprocessing. The two branches are combined after these stages. A product means a multiplication of two data-dependent scalars. Adding numbers, multiplying by constants, building the cache and updating it are priced separately. In the modular case we count evaluation of the rational bilinear formulas, without granting a lower bound against arbitrary finite-ring circuits.
+
+For reads, suppose a finite collection of scalar records stores key forms, value forms and bilinear summary cells in three separate pools. Access is deterministic and measurable. Each branch can see only its own pools, with no other input-dependent state. Repeated reads return the same record and convey no extra information. The summary decoder is linear in its read cells with weights determined by the query and the list of addresses. We count distinct records accessed for exact evaluation of the chosen real representation, even if that representation approximates the target.
+
+\begin{theorem}[Online evaluation]\label{thm:work}
+The separated stages require at least $a+c+h$ variable products. On generic real inputs the separated stores require at least $a+c+h$ distinct records. If at most $F$ such records are already available, at least $(a+c+h-F)_+$ must be fetched. For an integer ratio $g$ in the regime of Lemma~\ref{lem:bounds}, the common bound is at least
+\begin{equation}\label{eq:work}
+                    h+2N g^{L-1}\sqrt{d^2-h}.
+\end{equation}
+This minimum is attained at $h=d^2-m^2$ for integers $m\ge1$ with $mg^L\le d$, at bounded real growth $u=O(\epsilon^{-1/L})$ or $(L-1)b<p\le Lb$. Only the rational formula product count is asserted in the latter case.
+\end{theorem}
+\begin{proof}
+Every product in the first stage uses one key form. The span of those forms must contain all columns of all $U(X)$, giving the lower bound $a$. The same reasoning for value forms gives $c$. For summary products the bilinear cells used as a linear combination in each product must span the coefficient matrices $S(X)$ as $X$ ranges over the matrix units. This requires at least $h$ products.
+
+For any realized list of key reads, perturb the keys invisibly in the nullspace of these forms. With the other score inputs fixed the same score path is taken, so the row span of the reads must contain $U(qw^{\mathsf T})v$ for every $w$. A list shorter than $a$ has this property only on a proper polynomial exceptional set of $q,v$, since these vectors collectively span the key support. The value argument is symmetric. For a list of fewer than $h$ summary cells the corresponding coefficient span misses an output coordinate for generic $q$. For each such $q$ exact agreement then forces $k,v$ into a proper polynomial zero set. There are finitely many lists of distinct records. Here generic means outside these measure-zero exceptions, with the stated linear decoding rule and no cross-pool side information. The support bound and arithmetic--geometric mean give~\eqref{eq:work}.
+\end{proof}
+
+\subsection{Construction attaining the counts}
+
+The matching construction also fixes the notation for the subsequent proofs. Use the first $mg^L$ features in blocks of size $m$. The depth of block $i$ is $\lambda(i)=\min\{j\ge0:i\le g^j\}$, numbering from one. For nonzero $\delta$ embed an $m$ by $m$ matrix $H$ and define a projection by
+\[
+ C_\delta(H)=\operatorname{diag}\bigl(\delta^{\lambda(i)}H:
+                 1\le i\le g^L,\ 0_{\rm pad}\bigr),
+ \qquad P_\delta X=C_\delta(X_{11}).
+\]
+Set $S=(T-U)(I-P_\delta)$. There are $r$ groups of $g$ tokens. One score term per group sends input block $g(i-1)+j$ to block $i$ of token $j$ within that group. The value factor uses coefficient one. The key factor uses one on the very first block and $\delta^{-1}$ elsewhere. Thus both factors read only the first
+\[
+                       t=mg^{L-1}
+\]
+features of each token. On $C_\delta(H)$ distinct source blocks have zero cross terms. The score reproduces the first $g^{L-1}$ blocks of every token and omits only blocks of depth $L$ among the active blocks. As $E=(T-U)P_\delta$, this calculates the entire error. In particular
+\[
+ \epsilon=\frac{m\sqrt{g^L-g^{L-1}}}{d}|\delta|^L,\qquad
+ u\le |\delta|^{-1}/\sqrt g\quad(0<|\delta|\le1).
+\]
+The norm estimate follows by injective placement within each token group and disjoint groups. In the modular case $\delta=2^b$ gives residual divisible by $2^{Lb}$. The rank comparison following~\eqref{eq:model} makes $T-U$ injective, so $h=d^2-m^2$.
+
+The score uses $Nt$ products and reads in each stage. For the summary we need a rank-one basis of $(\im C_\delta)^\perp$ with the coefficient pairing. Use all cross-block and padding matrix units. For each further block $i>1$ and each within-block pair $j,k$ include
+\[
+  (e_{ij}+e_{1j})(e_{ik}-\delta^{\lambda(i)}e_{1k})^{\mathsf T},
+\]
+where $e_{ij}$ denotes a feature unit vector. The weighted diagonal blocks cancel on every $C_\delta(H)$. After deleting the cross-block terms these matrices have distinct unit pivots outside the leading block. This gives $h$ rank-one matrices. Cache the coefficients of the summary response in this basis. Each coefficient needs one read and one product with a query form, followed by fixed linear operations. This completes the attainment argument.
+
+\subsection{A reason to reject many candidates}
+
+For every real representation, even at finite error,
+\begin{equation}\label{eq:dom}
+       \frac{a}{Nd}+\frac h{d^2}\ge1-\epsilon^2,\qquad
+       \frac{c}{Nd}+\frac h{d^2}\ge1-\epsilon^2 .
+\end{equation}
+Indeed $MM^{\mathsf T}\preceq dI$ by completing the kernel basis to an orthonormal basis of $M_d$. The target stack has energy $N\ell$, of which a rank-$a$ approximation can capture at most $ad$. Use the error bound and repeat for $c$. In the modular model the zero-error versions follow from~\eqref{eq:smith}, since $\ell\le d\sigma_1(M)$ and likewise for $M'$.
+
+With positive prices on the three pools, $\alpha a+\beta c+\gamma h$ is at least
+\[
+      (1-\epsilon^2)\min\{(\alpha+\beta)Nd,\ \gamma d^2\}.
+\]
+For real $0\le\epsilon\le1$, truncating the cheaper pure expansion to a fraction $1-\epsilon^2$ of its equal-norm orthogonal terms attains this up to integer rounding. At vanishing error or in the modular model, assigning a fraction $h/d^2$ of independent contexts to full summaries and the rest to direct scores also matches or improves all three average counts. This comparison assumes comparable contexts and feasible placement. Keeping two representations for the same live request could require extra memory. The result directs the search toward hard per-request limits, differences in preparation costs and constraints on which data can be colocated.
+
+\section{When the operand caches may share space}\label{sec:state}
+
+Adding independent record counts can overprice a joint implementation. Let $\mathcal A,\mathcal B$ be the two support spaces in~\eqref{eq:a}, with projections $P_A,P_B$. Suppose a real cache is sufficient to recover $P_Ak,P_Bv$ and the summary response for all queries. Since these projections determine $U$, this is equivalent to knowing
+\[
+         \Phi(k,v)=(P_Ak,\ P_Bv,\ \widehat T^*(kv^{\mathsf T})).
+\]
+Here $^*$ denotes the adjoint in Frobenius coordinates. This contract permits reuse of each operand separately. A cache required only to return the final answer can simply retain the $d^2$ entries of the combined response.
+
+\begin{theorem}[Joint state]\label{thm:state}
+For $N\ge d$, any continuously differentiable encoding of $\Phi$ needs at least
+\begin{equation}\label{eq:state}
+ a+c+d^2-\left\lfloor ac/N^2+4d^2\epsilon^2\right\rfloor
+\end{equation}
+real coordinates. At the widths of Theorem~\ref{thm:work} with $t=mg^{L-1}$ and real error tending to zero in its regime, the sharp minimum is eventually
+\[
+                         d^2+2Nt-t^2 .
+\]
+\end{theorem}
+\begin{proof}
+The rank of the derivative of $\Phi$ is $a+c$ plus the rank of the last component on perturbations orthogonal to both supports. To estimate this rank, select $K,V$ independently as signed coordinate frames with $d$ distinct, uniformly chosen rows carrying the columns, and independent signs. Both have orthonormal columns. Differentiate in the entire ambient space.
+
+For the exact Gram map the restricted adjoint derivative acts on $X$ by
+\[
+ X\longmapsto\big((I-P_A)L_V X,\ (I-P_B)L_K X\big),\quad
+ L_V X=\operatorname{vec}(VX^{\mathsf T}),\quad
+ L_K X=\operatorname{vec}(KX).
+\]
+These $L$ maps are isometries. Put $D_1=L_V^*P_A L_V$ and $D_2=L_K^*P_B L_K$. They are positive contractions. The covariance of frame entries is $\E V_{ij}V_{kl}=\mathbf1_{i=k}\mathbf1_{j=l}/N$, and similarly for $K$. Thus $\E D_1$ acts on the left and $\E D_2$ on the right by the respective sums of diagonal token blocks of the projectors divided by $N$. Their feature traces are $a/N,c/N$. Independence gives
+\[
+                         \E\tr(D_1D_2)=ac/N^2.
+\]
+
+Let $W$ be the kernel of the restricted adjoint for $\widehat T$ and let $k_0=\dim W$. Define $z_i=\tr(P_W(I-D_i))$. On $W$ the exact derivative agrees with the error derivative. For an orthonormal matrix basis $X_j$ of the entire space,
+\[
+    z_1\le\sum_j\|E(X_j)v\|^2,\qquad
+    z_2\le\sum_j\|E(X_j)^{\mathsf T}k\|^2 .
+\]
+By the same covariance each expectation is at most $d^2\epsilon^2$.
+
+In the decomposition $W\oplus W^\perp$, the product of the two upper diagonal blocks has trace at least $k_0-z_1-z_2$, by nonnegativity of the trace of the product of their complements. The product of lower diagonal blocks has nonnegative trace. Each off-diagonal block of $D_i$ has squared Frobenius norm at most $z_i$ by $D_i^2\preceq D_i$. Cauchy's inequality therefore gives $\tr(D_1D_2)\ge k_0-2(z_1+z_2)$. Some frame pair has $k_0\le\lfloor ac/N^2+4d^2\epsilon^2\rfloor$.
+
+A nonzero derivative minor of order $j$ gives a local $j$-dimensional slice on which $\Phi$ is injective. Any sufficient encoder is injective there too. A smooth map to fewer than $j$ coordinates contradicts the constant rank theorem on a patch of maximal derivative rank. This proves~\eqref{eq:state} even for an arbitrary decoder.
+
+Finally $\sqrt{ac}\ge Nt$ by~\eqref{eq:product}. The function $2x-x^2/N^2$ is nondecreasing up to $Nd\le N^2$. Use $a+c\ge2\sqrt{ac}$ and integrality as $\epsilon$ tends to zero. For attainment, store the first $t$ features of both operands for every token and the entries of $K^{\mathsf T}V$ outside its first $t$ by $t$ block. These recover the full Gram matrix, the score and the omitted depth-$L$ contribution. They therefore recover the summary as well.
+\end{proof}
+
+The shared state can require more reconstruction work. Formula~\eqref{eq:state} bounds dimension, while the separate-store theorem bounds accesses for the stated decoder. Multiplying a dimension by a machine word size requires a specified storage format.
+
+\section{Actual binary rounding before the merge}\label{sec:round}
+
+Let $\RN_P$ be binary rounding to nearest with $P\ge3$ significant bits, including the leading bit, ties to even and unrestricted exponent range. Inputs $q,k,v$ have Euclidean norms at most one and exactly representable coordinates at that precision. Evaluate the two real branch outputs exactly, round each coordinate, add, and round the sum. Let $\eta$ bound the worst absolute error of every output coordinate relative to $V^{\mathsf T}Kq$. This isolates the effect of the materialization boundary.
+
+\begin{theorem}[Significand length]\label{thm:round}
+At fixed widths with $J\ge1$, any such family with $\eta\to0$ requires
+\begin{equation}\label{eq:fp}
+           P\ge(1+1/J)\log_2(1/\eta)-O_{N,d,r,h}(1).
+\end{equation}
+For integer $g=N/r$ and a summary rank cap $h$, this rate is attained up to an additive constant. With $J=0$ the error cannot tend to zero.
+\end{theorem}
+
+\begin{proof}
+Set $\rho=2^{-P}$ and let $M$ be the largest absolute coefficient of $U$. The exact target $3(1-\rho)/4$ is realized by one nonzero key $3/4$, value $1-\rho$ and unit query. It lies a distance $\rho/4$ from the nearest $P$-bit number, so $\rho\le4\eta$.
+
+If $M\ge32$, take unit coordinate vectors $q=e_a$, $w=e_b$, $k=e_i$, $v=e_j$ witnessing it. Replace $k,v$ by
+\[
+       (7e_i+e_{(1,a)})/8,\qquad (7e_j+e_{(1,b)})/8 .
+\]
+All coordinates are representable. The score magnitude is at least $(49-14-1)M/64>M/2$ by expansion. The target coordinate lies in $[1/64,1]$ since all inputs are nonnegative.
+
+Scale $q$ by $z=1/2,1/2+\rho,\ldots,1$. The target sweeps a range of at least $1/128$. The first rounded branch has magnitude at least $M/8$. For $\eta<1/256$, the pre-final sum has magnitude less than two, so both rounded branches have magnitude at least $M/16$. Both lie in a common lattice of spacing
+\[
+          \Delta=2^{\lfloor\log_2(M/16)\rfloor+1-P}
+                         \ge M\rho/16 .
+\]
+Rounding the sum preserves this lattice. Integer multiples with finer machine spacing are exact, and coarser grids are sublattices. The two endpoint outputs must differ. At some adjacent inputs the outputs differ by at least $\Delta$, whereas the true values differ by at most $\rho$. Thus $\Delta\le 2\eta+\rho$, and $M\rho\le96\eta$. For $M<32$ the initial test gives $M\rho\le128\eta$.
+
+On all coordinate probes the other branch has magnitude at most $2M+3$, using the bound on the first branch, the bounded target and the relative rounding error $\rho$. Reversing the three roundings therefore bounds each unrounded coefficient error by $\eta+2\rho+(3M+3)\rho\le405\eta$. In particular $\epsilon\le405\sqrt N d\eta$ and $u\le\sqrt N d^2 M$. By Lemma~\ref{lem:bounds}, $M=\Omega(\eta^{-1/J})$ when $J\ge1$. Combine this with $M\rho\le128\eta$ to obtain~\eqref{eq:fp}. The argument also excludes $J=0$.
+
+For attainment set $L=J$, $m=\lfloor d/g^J\rfloor$. Then $d^2-m^2\le h$. For $\eta=2^{-j}$, $j\ge1$, the following finite choice suffices for the construction of Section~\ref{sec:work}.
+\begin{equation}\label{eq:finite}
+  b_*=\lceil(j+1)/L\rceil,\qquad \delta=2^{-b_*},\qquad P=j+b_*+2.
+\end{equation}
+The score matrix is block diagonal by token group. Each block has spectral norm at most $2^{b_*}$ on a unit rank-one test, by injective placement and scaling. The omitted blocks give absolute error at most $\delta^L\le\eta/2$, since they are repeated copies of a submatrix of the test. Hence the score magnitude is at most $2^{b_*}$ and the summary magnitude is below $2^{b_*+1}$. The two rounding errors sum to at most $(2^{b_*-1}+2^{b_*})2^{-P}\le3\eta/8$. The pre-final sum is below two in magnitude, so final rounding adds at most $2^{-P}\le\eta/8$. Rounding any requested tolerance down to a dyadic tolerance changes the rate by a constant.
+\end{proof}
+
+This is a lower bound for actual round-to-nearest, with a witness drawn from the representable input set. No independent rounding noise is assumed. The additive constants can be large. The theorem does not choose a GPU datatype at a given tolerance. A fused contraction, an explicit low-order correction or an implementation whose internal rounding changes the branch values requires separate analysis.
+
+\paragraph{A finite check for the explicit construction.}
+For $j\ge10$ and the choice in~\eqref{eq:finite}, this construction requires $P\ge j+b_*$. The first probe already gives $P\ge j-2$. Set $q=w=e_{m+1}$, put $K_{1,m+1}=1/2+4\eta$, $V_{1,m+1}=1/2$, $K_{2,1}=V_{2,1}=13/16$, and set other entries to zero. These inputs are representable and inside the unit balls. The leading block of the test vanishes, so the two branches sum exactly to $1/4+2\eta$ before rounding. The score equals $169\cdot 2^{b_*-8}$. Both magnitudes are in $[2^{b_*-1},2^{b_*})$. Thus the rounded result belongs to $2^{b_*-P}\mathbb Z$. For $P\le j+b_*-2$ this misses the target by at least $2\eta$.
+
+If $P=j+b_*-1$, increase $V_{2,1}$ by $8\cdot2^{-P}$. The inputs remain representable, the norms remain below one for both operands and the branch magnitudes stay in the same interval. In units of $2\eta$, the score is $169\cdot2^{P-8}+6.5$ and the target is the odd integer $2^{j-3}+1$. Each branch is a half-integer with even floor. Both ties round downward, giving $1/4$ exactly and missing the target by $2\eta$.
+
+\subsection{An exact finite threshold for the construction}
+
+\begin{proposition}\label{prop:threshold}
+Fix the construction above, with $\eta=2^{-j}$, $j\ge\max\{12,L+8\}$, $b_*=\lceil(j+1)/L\rceil$ and $\delta=2^{-b_*}$. For coordinatewise evaluation under the rounding contract, the exact minimum significand length is
+\[
+                        P_{\min}=j+b_*+1 .
+\]
+\end{proposition}
+\begin{proof}
+Write $B=2^{b_*}\ge4$ and let $x,y'$ be the exact score and summary scalars for one coordinate. First set $P=j+b_*+1$. The score has magnitude at most $B$. If both magnitudes are at most $B$, each rounding costs at most $\eta/4$. If either magnitude is below $B/2$, that rounding costs at most $\eta/8$ and the final rounding costs at most $2^{-P}\le\eta/8$. If both magnitudes are at least $B/2$, both rounded values are multiples of $\eta/2$. Their sum has magnitude below two and is exactly representable.
+
+If $|y'|>B$, then $|x|>B-1-\eta/2>B/2$. The two roundings now cost at most $3\eta/4$ together and the final addition is again exact. The residual is smaller in this case. Let $\alpha,\beta$ be the norms of the restrictions of $k,v$ to the first $mg^{L-1}$ features per token. The score uses only these features and the residual only their complements. Thus $|x|\le B\alpha\beta$ and
+\[
+ |k^{\mathsf T}E(qw^{\mathsf T})v|
+ \le\delta^L\sqrt{1-\alpha^2}\sqrt{1-\beta^2}
+ \le\delta^L(1-|x|/B)\le\eta/4 .
+\]
+These cases prove sufficiency.
+
+The preceding probes exclude $P<j+b_*$. To exclude equality, set $P=j+b_*$, $\rho=2^{-P}$, $w=e_1$, and $q=e_1/4+7e_{m+1}/8$. With $f=mg^{L-1}+1$ the first feature at depth $L$, set
+\[
+ K_{2,1}=13/16,\qquad K_{2,f}=V_{2,f}=1/4,\qquad
+ V_{1,1}=13/16-64\rho .
+\]
+Take $V_{2,1}$ to be the next $P$-bit number strictly above $\eta/c_0$ with $c_0=13/64+(7/32)\mathbf 1_{L=1}$. All other entries are zero. These are representable unit-ball inputs. The target coordinate $z=c_0 V_{2,1}$ is in $(\eta,\eta+2\rho\eta]$. The omitted term is $R=2^{-Lb_*}/64$, so $2\rho\eta<R<\eta$ by $j\ge L+8$ and $j+1\le Lb_*\le j+L$. In particular $0<x+y'=z-R<\eta$.
+
+Direct substitution gives $x/\eta=1183\cdot2^{P-11}-45.5$, a half-integer with even floor. Both branch magnitudes lie strictly between $B/2$ and $B$, where the spacing is $\eta$. The score rounds down and the summary rounds to its negative. The error exceeds $\eta$.
+\end{proof}
+
+For $j=18,L=2$ the construction needs exactly 29 significant bits. This threshold concerns the specified dyadic construction with exact branch evaluation. Equation~\eqref{eq:fp} applies across representations and gives an asymptotic rate.
+
+\section{How much precision must cross a link?}\label{sec:code}
+
+Consider one scalar coordinate with exact branch values $x,y$. The senders observe their respective scalars and the receiver wants their sum $h_0=x+y$ within absolute error $\tau$. There is no feedback or other input. Use real unit balls for the query and operands. A bound $\sqrt N d\epsilon\le\tau$ on the approximation error then gives error at most $2\tau$ against the target. Conversely any guarantee $\tau$ against the target gives a $2\tau$ guarantee against $h_0$ in this regime.
+
+\newpage
+\begin{lemma}[Attainable pairs]\label{lem:rectangle}
+If $\sqrt N d\epsilon\le1/16$, there is a query and output coordinate with score matrix of spectral norm $\sigma\ge u\sqrt N/(d\sqrt r)$ for which every pair
+\[
+                 |x|\le\sigma/32,\qquad |h_0|\le1/16
+\]
+is attained. The same key and value inputs produce both branch values of each pair.
+\end{lemma}
+\begin{proof}
+Some matrix unit $X=qw^{\mathsf T}$ satisfies $\|U(X)\|_F\ge\sqrt N u/d$, by the sum of squared basis norms. Its image has rank at most $r$. Write $A=U(X)$, $B=T(X)$, $C=\widehat T(X)$ and let $l,z$ be a top left and right singular pair of $A$. The case $\sigma=0$ is immediate by varying the target on a unit direction. Since $B$ is a rank-$N$ partial isometry and $r<N$, choose a unit $z_0$ in $\ker A\cap\im B^{\mathsf T}$. Then $z_0\perp z$ and $\|Bz_0\|=1$.
+
+If $|l^{\mathsf T}Bz_0|\ge1/2$, fix $k=l$ and use $v=(a'z+b'z_0)/2$. Choose $a'=2x/\sigma$, then solve for $b'$ using $k^{\mathsf T}Cv=h_0$. This is possible with $|b'|\le1$ since $|l^{\mathsf T}Cz_0|\ge7/16$, $|a'|\le1/16$ and $\|C\|\le17/16$.
+
+Otherwise take $l_0$ along the unit projection direction of $Bz_0$ perpendicular to $l$. Choose $v=(z\pm z_0)/2$ with $|l_0^{\mathsf T}Cv|\ge(\sqrt3/2-1/16)/2>1/3$. Set $k=(a'l+b'l_0)/2$. Now $a'=4x/\sigma$ has magnitude at most $1/8$, and $|b'|\le3(1/8+17/128)<1$ suffices. All vectors have norm at most one.
+\end{proof}
+
+\begin{theorem}[Two interfaces for the same sum]\label{thm:comm}
+Under the hypotheses of Lemma~\ref{lem:rectangle}, suppose $\sigma\ge 4$ and $\tau<1/32$. A deterministic fixed-length code requires at least
+\[
+                \log_2(\sigma/\tau)-O(1)
+\]
+bits per sender if each message has an interval as its scalar preimage, even with an arbitrary decoder. The same bound holds for arbitrary encoders if reconstruction must take the form $f(x)+g(y)$, each number decoded from its own message. With unrestricted scalar encoders and a joint decoder, the optimal cost is $\log_2(1/\tau)+O(1)$ bits per sender.
+\end{theorem}
+\begin{proof}
+For any $s,t$ in the score interval with $|s-t|\le1/8$, fix the second scalar at $-(s+t)/2$. Both cases occur by Lemma~\ref{lem:rectangle}. A common code for $s,t$ implies $|s-t|\le2\tau$. Thus an interval cell covers at most $2\tau$ within the interval. The same local argument applies to the other sender with the first scalar fixed at the negative midpoint.
+
+For additive reconstruction let $f$ be the first reconstructed value as a function of its input. Then $|f(t)-f(s)-(t-s)|\le2\tau$ for these nearby pairs. For arbitrary pairs, chain at most $8|s-t|+1$ such steps. Equal labels imply $|s-t|\le2\tau/(1-16\tau)$. The same holds for the second sender. Covering an interval of length $\sigma/16$ gives the asserted cost.
+
+For a general decoder, fixing either input to zero still gives a constant length of possible sums, proving the smaller lower bound. For attainment set $H=17/16$ so $|h_0|\le H$. Send independently
+\[
+        \operatorname{round}(x/\tau)\bmod M,\qquad
+        \operatorname{round}(y/\tau)\bmod M,\qquad
+        M=\lfloor2(H/\tau+1)\rfloor+1 .
+\]
+The centered residue of their sum equals the actual sum of the rounded integers since its magnitude is less than $M/2$. Multiplication by $\tau$ incurs at most $\tau$ absolute error. The local quantization must be accurate \emph{before} taking the residue.
+\end{proof}
+
+At $\epsilon\asymp\tau\to0$ the interval and additive restrictions cost at least $(1+1/J)\log_2(1/\tau)-O(1)$ bits per sender at fixed dimensions. Uniform quantization on the construction's branch range attains this order when $g$ is integral. A joint decoder removes the extra $\log_2(1/\tau)/J$ term. This is an application of established ideas in distributed quantization and computation of sums~\cite{lattice,wyner}. The attainable-pair argument checks that the input correlation in this particular computation still allows the lower bound. Sending the residues after a coarse floating-point store cannot restore discarded digits.
+
+For the dyadic tolerance of~\eqref{eq:finite} the same construction permits a simple fixed packet. Quantize each exact branch to spacing $\eta/2$ and reduce modulo $2^{j+3}$ in integer units of that spacing. The branch sum has magnitude at most $1+\eta/2$. The rounded integer sum therefore has magnitude at most $2/\eta+2<4/\eta$, so centering is unambiguous. This gives at most $j+3$ transmitted bits per sender for total error at most $\eta$, including the approximation error.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.70cm,y=.115cm,font=\footnotesize]
+\foreach \y in {16,24,32,40,48}{
+  \draw[black!18] (0,\y-12)--(12,\y-12);
+  \node[left] at (0,\y-12) {\y};}
+\draw (0,39)--(0,0)--(12,0);
+\foreach \j in {12,14,16,18,20,22,24}{
+ \draw (\j-12,0)--(\j-12,-.6) node[below]{\j};}
+\draw[densely dashed,black!45] (6,0)--(6,37);
+\draw[very thin] (0,14)--(12,38);
+\draw[very thin] (0,3)--(12,15);
+\foreach \j in {12,...,24}{
+  \fill (\j-12,2*\j-10) circle[radius=1.7pt];
+  \draw[fill=white] (\j-12,{\j+ceil((\j+1)/2)-11}) circle[radius=1.8pt];
+  \fill (\j-12,\j-9) ++(-1.4pt,-1.4pt) rectangle ++(2.8pt,2.8pt);}
+\node[right] at (12.05,38) {Local, $L=1$};
+\node[right] at (12.05,26) {Local, $L=2$};
+\node[right] at (12.05,15) {Residue};
+\foreach \y/\labeltext in {26/38,17/29,9/21}{
+ \node[above left,inner sep=2pt] at (6,\y) {\labeltext};}
+\node[below] at (6,-3.8) {Accuracy exponent $j$ for absolute error $2^{-j}$};
+\node[rotate=90] at (-1.2,19.5) {Bits};
+\end{tikzpicture}
+\caption{Two different precision requirements. Circles give the minimum significand length for the construction under separate rounding. Squares give a sufficient message length per scalar when the encoder can quantize before rounding. At $j=18,L=2$ the requirements are 29 significant bits and a 21-bit residue. A significand excludes sign and exponent.}
+\label{fig:precision}
+\end{figure}
+
+\section{Finite messages for reusable operands and scores}\label{sec:mod}
+
+We now return to the residue model of Section~\ref{sec:support}. This section prices an earlier link. The receiver must compute the score branch with future values. The bounded-sum decoder in Section~\ref{sec:code} lacks this ability.
+
+Throughout Sections~\ref{sec:mod} and~\ref{sec:sum} take integers $g\ge2$ and $L,m,b\ge1$ and assume
+\begin{equation}\label{eq:sat}
+ N=gr,\qquad d=g^L m,\qquad h\le s=d^2-m^2,\qquad
+ p=Lb,\quad D=p+b .
+\end{equation}
+The scaled maps $2^bU,2^bS$ are integral over $\OO$ and their sum agrees with $2^bT$ modulo $2^D$. Initially allow every input coordinate to take any residue modulo $2^D$. A code is deterministic, fixed length, and otherwise unrestricted. All costs are worst case. No auxiliary data from another branch are supplied. For a single cache deployment, the same code must handle all future opposing operands. Thus an encoding that merges two inputs is legal only if they give the same response on every test.
+
+\newpage
+\begin{theorem}[Separate caches and one score message]\label{thm:bits}
+The first two statements hold for every representation satisfying~\eqref{eq:sat}. The third minimizes also over representations.
+\begin{enumerate}
+\item The combined length of separate encodings of $k$ and $v$ sufficient for every query to recover the scaled score output modulo $2^D$ is $2rdD-rmb$ bits.
+\item A sender knowing $q,k$ sends one message to a receiver that must recover that output for arbitrary $v$. The worst-case cost is $rD$ bits, even when $q$ is public.
+\item If key and value coordinates are restricted to their canonical $p$-bit representatives, the minimum combined cache length over admissible representations becomes $2rdp$ bits.
+\end{enumerate}
+\end{theorem}
+
+\subsection{The forced elementary divisors}
+
+We first prove the structure behind the bit counts. All basis changes in the lifted model are invertible over $\OO$ and hence over every residue ring. For a matrix $C$ of full column rank let $\nu(C)$ denote the minimum 2-adic valuation of a maximal minor, equivalently the sum of its Smith exponents. A primitive column matrix has independent columns modulo two and admits an integral left inverse.
+
+The precision bound of Lemma~\ref{lem:bounds} gives $h=s$. The horizontal and vertical stacks of an integral kernel basis have visible dimensions exactly $m$ modulo two. Thus the reduced kernel fills the corresponding $m$ by $m$ rectangle. Select $X_0\in\ker S$ with reduction of rank $m$. For a single such matrix the same truncation as in~\eqref{eq:smith} gives
+\[
+ g\sigma_k(X_0)\le \sigma_{k+b}(X_0),\qquad 1\le k\le p.
+\]
+Iterate from $k=1$, and backward from the bound $d$ using $k=p,p-b,\ldots,b$. Monotonicity forces $\sigma_k=g^jm$ for $jb<k\le(j+1)b$, $0\le j<L$, and $\sigma_{p+1}=d$. By changing feature bases, and applying their matching changes on the token outputs to preserve $T$, take
+\begin{equation}\label{eq:smithx}
+ X_0=\operatorname{diag}(2^{b \lambda_j}),\qquad
+ \lambda_j=\min\{i\ge0:j\le g^i m\},\quad 1\le j\le d.
+\end{equation}
+Call the first $m$ coordinates the head block $H$ and the rest the tail $R$. These names refer to matrix blocks within one attention head.
+
+Flatten the coefficients of $2^bU$ with $(k,q)$ on one side and $(v,w)$ on the other. Its rational rank is at most $r$. Integral Smith factorization, padding by zero terms if necessary, gives
+\begin{equation}\label{eq:AB}
+ 2^bU(X)=A(I_r\otimes X)B^{\mathsf T},\qquad
+ A=[A_1'\ \cdots\ A_r'],\quad B=[B_1'\ \cdots\ B_r']
+\end{equation}
+with integral $Nd$ by $rd$ matrices $A,B$. Write $A_H,B_H$ for their $rm$ head columns. Both $A,B$ have full column rank. Indeed $2^bT(X_0)$ has exactly $rd$ factors visible modulo $2^D$. In the corresponding $rd$ by $rd$ diagonal minor, the valuation of the determinant is unchanged by the perturbation in~\eqref{eq:grid}. Divide each row by its diagonal power to see this. Factoring the same minor in~\eqref{eq:AB} gives
+\[
+ \nu(A)+\nu(B)\le rdb+Nb\sum_{j\le d/g}\lambda_j-rb\sum_{j\le d}\lambda_j=rmb.
+\]
+The last equality follows by summing the level multiplicities.
+
+In the other direction $A_H B_H^{\mathsf T}\equiv0\bmod 2^b$ by~\eqref{eq:smithx}. Take separately minimizing $rm$-row restrictions of $A_H,B_H$. Their product with the second transposed is divisible by $2^b$, so $\nu(A_H)+\nu(B_H)\ge rmb$. Expanding full minors along head columns proves
+\begin{equation}\label{eq:saturation}
+ \nu(A)=\nu(A_H),\quad \nu(B)=\nu(B_H),\quad \nu(A)+\nu(B)=rmb.
+\end{equation}
+Consequently the tails on each side are primitive even after quotienting by the saturated head span. To verify this, choose an integral basis of the rational head space intersected with $\OO^{Nd}$, and extend to an ambient basis. Expanding in these coordinates factors every nonzero full minor by the head determinant. Equality in~\eqref{eq:saturation} leaves a unit tail minor in the quotient.
+
+Write $A_H=P C$, $B_H=Q F$ in primitive bases. The square matrix $C F^{\mathsf T}$ is $2^b$ times a unimodular matrix. Each head exponent is therefore at most $b$. The full matrices have the head exponents and zero tail exponents, by completing the primitive bases with the tails. In particular, the $r$ vectorized matrices $A_i'$ are independent modulo two, since one fixed tail column per channel already is. The same holds for $B_i'$.
+
+\subsection{Counting the messages}
+
+\begin{proof}[Proof of Theorem~\ref{thm:bits}]
+Two keys are distinguishable precisely when $A^{\mathsf T}k$ differs modulo $2^D$. A difference in one query coordinate gives a nonzero combination of the $B_i'$, detected by some $v,w$ because those matrices have a left inverse after vectorization. Exchanging sides gives the value criterion. An exponent $\alpha\le b$ contributes $D-\alpha$ bits to the image. Equation~\eqref{eq:saturation} yields the claimed sum. Indexing the images attains it.
+
+With $q$ equal to one tail coordinate vector in the transformed basis, the $r$ selected key columns are primitive. All $2^{rD}$ score vectors occur and are distinguishable by the value tests just used. Sending the $r$ scaled scores themselves suffices.
+
+For canonical $p$-bit inputs, work in the original input coordinates. The invariant factors of the key map persist under feature basis changes. Choose $rd$ original rows attaining its minimum minor valuation. The square restriction has inverse with denominator exponent at most $b$ since it retains the full column lattice exponents. Equivalently, factor the tall matrix into a primitive matrix times its square lattice factor. A minimizing row set selects a unit minor of the primitive part. Varying those $rd$ inputs gives no collisions since equality after the map modulo $2^D$ implies equality of the inputs modulo $2^p$. The tests distinguishing unequal images require only original coordinate units for the opposing inputs, so they remain available. Apply the same argument to values. The construction in Section~\ref{sec:work} uses only $rd$ raw inputs on each side, so storing their canonical values attains the bound.
+\end{proof}
+
+For full lifts with $N=d=128$, $r=64$ and $p=16$, taking $L=1$ gives $rD=2048$ bits, exactly the ordinary score payload $Np$. With $L=2$ this falls to 1536 bits, while the required summary rank rises. The lift is a genuine assumption. If only the final residue matters, both parties could agree to discard the high input bits and use canonical representatives. That changes the branch values they must preserve.
+
+\section{The summary before the query}\label{sec:sum}
+
+The summary is a function of the \emph{same} key and value arrays. Counting independent probes in the entire $Nd$ by $Nd$ coefficient space could overstate its size. Here the sender sees a single pair $(k,v)$, produces a record before $q$ is known, and must support exact recovery of the scaled summary branch $2^b S$ modulo $2^D$ for all queries. Both operands are full lifts.
+
+\begin{theorem}[Isolated summary]\label{thm:sum}
+Under~\eqref{eq:sat}, if $r\ge d+1$, the least possible length of this record over admissible representations is
+\begin{equation}\label{eq:costsum}
+                   ps+bd(d-m)\quad\text{bits}.
+\end{equation}
+\end{theorem}
+
+\subsection{A common basis for the channels}
+
+Continue with the coordinates of~\eqref{eq:smithx}. Every integral $m$ by $m$ matrix $Z$ lifts to an element of $\ker S$ with head block $Z$ and all other blocks divisible by $2^b$. Indeed, both kernel stacks have visible dimension $m$ modulo $2^b$, and $X_0$ contains the identity on that block. An entry outside the corresponding row or column support surviving modulo $2^b$ would give another visible pivot by elimination against the identity. The head projection is onto because it is already onto modulo two.
+
+Substitution of these lifts in~\eqref{eq:AB} gives $C(I_r\otimes Z)F^{\mathsf T}\equiv0\bmod 2^b$ for all $Z$. As $CF^{\mathsf T}$ is $2^b$ times a unimodular matrix, $C(I_r\otimes Z)C^{-1}$ is integral. Hence the lattice $C^{-1}\OO^{rm}$ is invariant under all $I_r\otimes Z$. Applying matrix units to extract and copy each feature shows that this lattice has the form $\Lambda\otimes\OO^m$ for a lattice $\Lambda$ in the $r$ channel coordinates. It lies between $\OO^{rm}$ and $2^{-b}\OO^{rm}$. Diagonalize $\Lambda$ by an integral change of channel basis and apply the inverse transpose on the other side of~\eqref{eq:AB}. Use the same changes on tail columns, which preserve their independence in the quotient.
+
+Absorbing integral units into primitive columns, the two channel matrices in~\eqref{eq:AB} now have the form
+\begin{equation}\label{eq:chan}
+ A_i'=[2^{a_i}P_{iH},P_{iR}],\qquad
+ B_i'=[2^{b-a_i}Q_{iH},Q_{iR}],\qquad 0\le a_1\le\cdots\le a_r\le b .
+\end{equation}
+Here the full concatenations $P$ and $Q$ are primitive. Indeed the lattice diagonalization makes the head columns of $C$ a primitive basis times the stated powers, and $CF^{\mathsf T}$ forces the complementary powers on $F$. Consequently $P^{\mathsf T}k$ and $Q^{\mathsf T}v$ can be prescribed independently. Write their coordinates as matrices $K',V'$ with one row per channel. In block order $HH,HR,RH,RR$ the contributions to the unscaled $U$ from row $i$ have multipliers
+\[
+                    1,\quad 2^{a_i-b},\quad 2^{-a_i},\quad 2^{-b}.
+\]
+
+\subsection{Reaching enough different summaries}
+
+\begin{proof}[Proof of Theorem~\ref{thm:sum}]
+Write $n=d-m$. The coefficients of the summary output, indexed by $q$ and $w$, are those of $T-U$ modulo $2^p$. In their $s$ entries outside $HH$, multiply each entry by $2^z$, $0\le z\le b$, so that its coefficients in the varying inputs are integral. Each resulting entry is recoverable modulo $2^{p+z}$ from the scaled branch. If the resulting linear map in the varying operand is onto modulo two, it has an integral right inverse, so these entries give $ps+\sum z$ independent bits.
+
+Take the $m$ smallest channels $I$ and the $n$ largest $J'$ in the ordering~\eqref{eq:chan}. They are disjoint. If $a_i<b$ on $I$ and $a_i>0$ on $J'$, prescribe $K'$ to have the head identity on rows $I$, the tail identity on $J'$ and zeros elsewhere. Scale $HR$ by row exponents $b-a_i$ on $I$, $RH$ by $a_i$ on $J'$ and $RR$ by $b$. All exponents are positive, so the target term disappears modulo two. The remaining entries select distinct coordinates of $V'$. The sum of exponents is
+\[
+   bn^2+n\sum_{i\in I}(b-a_i)+m\sum_{i\in J'}a_i
+   \ \ge\ bn^2+bmn=bdn.
+\]
+
+If the smallest exponent on $J'$ is zero, at least $m+2$ of the $a_i$ are zero. If the largest on $I$ equals $b$, transposing exchanges the two sides and reduces to the same case. Let $P_0$ select the zero-exponent rows by setting all other rows to zero, and denote their number by $n_0$.
+
+Two consequences of~\eqref{eq:smithx} will be useful, both modulo two.
+\begin{enumerate}
+\item For any tail coordinate $j$, $P_i e_j$ has support only at feature depths strictly less than $\lambda_j$ in~\eqref{eq:smithx}. Indeed choose $v$ with $Q^{\mathsf T}v$ equal to that channel and coordinate unit. Then
+\[
+    2^{b(\lambda_j-1)} P_i e_j \equiv (I_N\otimes X_0)v\pmod{2^p}.
+\]
+Division proves the assertion since $b(\lambda_j-1)<p$.
+\item For $a_i=0$, $P_{iH}=c_i\otimes I_m$ modulo two, embedded in the head features, and the token vectors $c_i$ are independent. To see this, choose $Q^{\mathsf T}v$ supported on a single head coordinate $j$ of row $i$. In the kernel lift of any $Z$ above, the tail to head term has multiplier one for this row and vanishes modulo two. Thus $P_{iH} Z e_j=(I_N\otimes Z)v_H$ modulo two, using $v_H$ for the original head coordinates. Vary $Z$ over matrix units to obtain the stated form. Independence follows from primitivity of $P$.
+\end{enumerate}
+
+Scale the $HR,RR$ coefficients by $2^b$ and leave $RH$ unscaled. To keep the latter integral prescribe $V'_{iH}=2^{a_i} W_i$ and allow $V'_R$ free, using a fixed integral right inverse of $Q^{\mathsf T}$. Modulo two the scaled first pair depends on $V'_R$ through the matrix
+\[
+                   [P_0 K'_H,\ K'_R]^{\mathsf T}.
+\]
+When $V'_R=0$, the identity for $X_0$ gives $V_H=C_0P_0 W$ modulo two, with $C_0$ the matrix of $c_i$ columns extended by zero on other channels. The remaining $RH$ response to $W$ is therefore $F_0^{\mathsf T}W$ with
+\[
+                   F_0=P_0 C_0^{\mathsf T}K_R-K'_R .
+\]
+Here $K_R$ contains the original tail features. If $[P_0K'_H,K'_R]$ has rank $d$ and $F_0$ has rank $n$, all selected entries can be prescribed.
+
+Choose $k$ uniformly modulo two. The matrix $K'$ is uniform. The probability that the first matrix lacks rank $d$ is less than $2^{m-n_0}+2^{d-r}$, by exposing head columns first and then tail columns. For each fixed nonzero $y\in\F_2^n$, $F_0y$ is uniform. Indeed the defining linear forms have vectors $c_i\otimes y-P_{iR}y$ for zero channels and $-P_{iR}y$ otherwise. At the largest feature depth occurring in $y$, the former have independent leading terms by the two observations above. The latter are independent by primitivity. A union bound gives failure probability less than $2^{n-r}$ for the second matrix. Since $n_0\ge m+2$ and $r\ge d+1$, the sum of the three bounds is at most one, with strict inequality for the actual failure probability. Thus one key works. This gives $bdn$ added bits also in the exceptional case.
+
+For attainment use Section~\ref{sec:work}. The entries of $(T-U)^*(kv^{\mathsf T})$ outside $HH$ determine the summary through $(I-P_\delta)^*$, an integral map killing dependence on the leading entries. Each of the $n$ tail rows needs $p+b$ bits per entry, while the remaining $mn$ entries need $p$. The total is~\eqref{eq:costsum}.
+\end{proof}
+
+At $g=2,L=1$ the minimum is $5pd^2/4$ although there are only $3d^2/4$ summary channels. A full ordinary summary needs $pd^2$ bits and attains all possibilities when $N\ge d$ by fixing $K$ to contain an identity. The length hypothesis in Theorem~\ref{thm:sum} is sufficient. It cannot simply be dropped. At $N=2,d=16,g=2,L=1$, both input arrays together occupy $128p$ lifted bits, less than the proposed $320p$ summary bound. A joint code could send the arrays.
+
+\section{Decisions on a heterogeneous system}\label{sec:decision}
+
+\subsection{Precision can change the arithmetic count}
+
+Fix $N=d=128$, $r=64$ and $h=15{,}360$. Thus $m=32$ and $J=2$. Table~\ref{tab:example} compares two admissible growth regimes. For the modular interpretation take $p=16$. For the real interpretation the constructions use $u=O(\epsilon^{-1/L})$. The first row permits the faster growth. Both the operation and the read counts include the summary.
+
+\begin{table}[htbp]
+\centering
+\caption{Minimum costs at fixed widths. Products refer to exact bilinear stages. Reads and joint dimensions refer to the respective real cache models.}
+\label{tab:example}
+\vspace{4pt}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
+\toprule
+$L$ & $b$ & $t$ & Score records & Products or separate records & Joint dimension\\
+\midrule
+1 &16&32&8,192&23,552&23,552\\
+2 &8&64&16,384&31,744&28,672\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The stricter bound forces 8,192 additional variable multiplications in the separated model. If each accessed record occupies two bytes and none is resident, the record counts correspond to 46 and 62 KiB per query. This conversion is conditional on the chosen format being adequate. Direct evaluation uses 32,768 products and a full prepared summary uses 16,384. A planner that can use the full summary has little reason to choose either hybrid on these counts alone.
+
+\subsection{A narrower representation can cost more bytes}
+
+For a second comparison use $N=512,d=128,r=256,p=16$. Now $r\ge d+1$. At each level use the limiting width of~\eqref{eq:sat}. Table~\ref{tab:wire} prices three distinct interfaces, each under the full-lift contract. Here $m$ varies across rows.
+
+\begin{table}[htbp]
+\centering
+\caption{Minimum fixed payloads for the separate interfaces. KiB denotes 1,024 bytes. The $K,V$ totals exclude summary storage.}
+\label{tab:wire}
+\vspace{4pt}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+$L$ & $b$ & $m$ & $s$ & $K,V$ (KiB) & Score link (bytes) & Summary (KiB)\\
+\midrule
+1 &16&64&12,288&224&1,024&40\\
+2 &8&32&15,360&184&768&42\\
+4 &4&8&16,320&159&640&39.375\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+An ordinary score message uses 1,024 bytes and an ordinary full summary occupies 32 KiB. The first hybrid halves the number of scores yet uses the same message length. The second saves 256 bytes on that link. If the designer also has to transfer its isolated 42 KiB summary once across that same serial boundary, the raw byte saving over direct scores starts only after 168 queries. This conditional accounting assumes both routes already have their required operands in place, and excludes the cost of creating the summary. If shipping the full ordinary summary once is possible, the latter wins the byte comparison against all three rows. Independent placements, local preparation or another capacity limit must change the decision.
+
+\subsection{A test protocol}
+
+\paragraph{Specify the consumer.}
+Identify which quantities must survive a boundary. Check whether a remote node needs independent values, a reusable response, or only a final sum. Record whether it already holds side information. Apply the corresponding theorem only at that boundary. Allow the comparison planner to fuse branches, change the reduction order and choose between buffering and state updates.
+
+\paragraph{Price physical resources separately.}
+Count prepared and updated records, actual storage widths, cache-line traffic, packed packet sizes, number of launches and exposed dependencies. Amortize preparation over the measured number of reuses. Measure both directions of each link under simultaneous device memory traffic. For a resource $i$ with sustained capacity $C_i$ and necessary demand $D_i$, its service time is at least $D_i/C_i$ if the capacity is a valid upper bound. Combine concurrent independent resource bounds by a maximum. Sum demands sharing one serialized resource. Use a measured rate as a prediction with uncertainty. A single peak specification cannot price synchronization.
+
+\paragraph{Challenge the prediction.}
+Test precisions immediately above and below the threshold in Section~\ref{sec:round}, including the tie case, and compare a rounded store, fused computation, and quantization before and after that store. Test adversarial inputs separately from retained model traces. Compare direct scores, a full matrix state, buffered updates and a mixture across independent contexts. Hold acceptance tolerance fixed. Vary reuse, batch size, cache residency and the placement of fast and slow links on held-out configurations. Report time to first output, dependent-step latency and saturated throughput separately. A predicted saving that disappears after packing, updates or numerical safeguards should disqualify that implementation.
+
+\section{Verification and limitations}
+
+The supplement includes a C11 calculator, \texttt{price.c}, and four verification programs. The first, \texttt{work\_check.c}, checks the integral rank-one decoder and evaluates the counts in Table~\ref{tab:example}.
+
+The program \texttt{rounding\_check.c} checks the final failing precision of Proposition~\ref{prop:threshold} for 138 parameter pairs, tests the earlier witnesses and enumerates 1,120,944 dyadic inputs in six smaller families. On the $L=2$, $\delta=2^{-9}$ family with tolerance $2^{-18}$, 25 significant bits first pass the sweep and 19 bits per residue suffice. This subset has zero representation error and a narrower range of sums. The uniform $L=2$ illustration instead uses $\delta=2^{-10}$ on representable unit-ball inputs. It requires exactly 29 significant bits at the stated rounding boundary. Transmitting 21-bit residues is possible when the sender quantizes the accurate result before rounding it for storage.
+
+The program \texttt{smith\_check.c} checks the scores and separate caches, including exhaustive distinguishability in the smallest example. \texttt{summary\_check.c} verifies the normalized response ranks in both orientations in five cases. At $N=d=3,r=1,p=b=1$ it finds 88 of 256 normalized parity patterns. With at most six additional bits this gives at most $88\cdot64$ states and a 13-bit code, below the 14 bits an unrestricted extrapolation of Theorem~\ref{thm:sum} would predict.
+
+The calculations are theoretical. The programs check examples, while the lower bounds on arbitrary admissible algorithms rest on the proofs. None gives a lower bound on GPU instructions, occupancy or elapsed time for all implementations. The main design lesson is to state the required intermediate result before counting its channels. The computation can force extra precision at one boundary, and the next consumer may allow that precision to be discarded.
+
+\begin{thebibliography}{9}
+\small\setlength{\itemsep}{5pt}
+\bibitem{linear} A.~Katharopoulos, A.~Vyas, N.~Pappas, and F.~Fleuret.
+\papertitle{https://arxiv.org/abs/2006.16236}{Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention}. ICML, 2020.
+\bibitem{prior} \emph{Cancellation in Linear Attention. Width, approximation and the cost of intermediate precision}. Companion research manuscript, December 13, 2026. Sections 2--3.
+\bibitem{sol} E.~Solomonik, J.~Demmel, and T.~Hoefler.
+\papertitle{https://doi.org/10.1137/20M1338599}{Communication Lower Bounds of Bilinear Algorithms for Symmetric Tensor Contractions}. SIAM Journal on Scientific Computing, 2021.
+\bibitem{ju} C.~Ju, Y.~Zhang, and E.~Solomonik.
+\papertitle{https://arxiv.org/abs/2107.09834}{Communication Lower Bounds for Nested Bilinear Algorithms via Rank Expansion of Kronecker Products}. arXiv:2107.09834, 2021.
+\bibitem{dai} Z.~Dai and L.-H.~Lim.
+\papertitle{https://arxiv.org/abs/2207.08769}{Numerical Stability and Tensor Nuclear Norm}. arXiv:2207.08769, 2022.
+\bibitem{buffer} L.~Zou and L.~Zhong.
+\papertitle{https://arxiv.org/abs/2605.19049}{KVBuffer: IO-aware Serving for Linear Attention}. arXiv:2605.19049, 2026.
+\bibitem{atg} OpenAI.
+\papertitle{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex}{Arithmetic Tensor Geometry}. Preprint, December 2026.
+\bibitem{lattice} D.~Krithivasan and S.~S.~Pradhan.
+\papertitle{https://arxiv.org/abs/0707.3461}{Lattices for Distributed Source Coding: Jointly Gaussian Sources and Reconstruction of a Linear Function}. arXiv:0707.3461, 2007.
+\bibitem{wyner} P.~Mayekar, A.~T.~Suresh, and H.~Tyagi.
+\papertitle{https://proceedings.mlr.press/v130/mayekar21a/mayekar21a.pdf}{Wyner-Ziv Estimators: Efficient Distributed Mean Estimation with Side Information}. AISTATS, PMLR 130, 2021. Section 3.1.
+\end{thebibliography}
+\end{document}

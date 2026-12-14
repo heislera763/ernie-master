@@ -1,0 +1,10 @@
+N=2 d=2 g=2 L=1 p=1 b=1 K=3 V=4 total=7 wire=2 bits
+Exhaustive classes K=8 V=16 wire=4
+N=6 d=18 g=3 L=2 p=6 b=3 K=312 V=324 total=636 wire=18 bits
+N=4 d=8 g=2 L=3 p=6 b=2 K=124 V=128 total=252 wire=16 bits
+N=128 d=128 g=2 L=1 p=16 b=16 K=196608 V=262144 total=458752 wire=2048 bits
+N=128 d=128 g=2 L=2 p=16 b=8 K=180224 V=196608 total=376832 wire=1536 bits
+N=128 d=128 g=2 L=4 p=16 b=4 K=161792 V=163840 total=325632 wire=1280 bits
+N=512 d=128 g=2 L=1 p=16 b=16 K=786432 V=1048576 total=1835008 wire=8192 bits
+N=512 d=128 g=2 L=2 p=16 b=8 K=720896 V=786432 total=1507328 wire=6144 bits
+N=512 d=128 g=2 L=4 p=16 b=4 K=647168 V=655360 total=1302528 wire=5120 bits

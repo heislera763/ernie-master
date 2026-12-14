@@ -1,0 +1,351 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage{lmodern,array}
+\usepackage[T1]{fontenc}
+\usepackage[letterpaper,textwidth=6.15in,textheight=8.80in,centering,footskip=33pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,microtype,tikz}
+\usepackage[hidelinks,pdfencoding=auto]{hyperref}
+\hypersetup{pdftitle={Cancellation in Linear Attention},
+  pdfsubject={Rank, approximation, and arithmetic obstructions}}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\DeclareMathOperator{\rank}{rank}
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\newcommand{\cC}{\mathcal C}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\bits}{\log_2}
+\newcommand{\dx}{\Delta_x}
+\newcommand{\ind}{\mathbf 1}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\papertitle}[2]{\href{#1}{\emph{#2}}}
+\setlength{\abovecaptionskip}{7pt}
+\setcounter{secnumdepth}{2}
+\setlength{\emergencystretch}{1.3em}
+\setlength{\floatsep}{12pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{15pt plus 3pt minus 4pt}
+\setlength{\intextsep}{14pt plus 2pt minus 3pt}
+\renewcommand{\topfraction}{.85}
+\renewcommand{\bottomfraction}{.72}
+\renewcommand{\textfraction}{.12}
+\renewcommand{\arraystretch}{1.10}
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\raggedbottom
+\pagestyle{plain}
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Cancellation in Linear Attention\par}
+\vspace{6pt}
+{\large Width, approximation and the cost of intermediate precision\par}
+\vspace{8pt}
+December 13, 2026
+\end{center}
+
+\begin{abstract}
+We study a linear-attention numerator implemented as a sum of two factorizations, one sharing token scores and one sharing a precomputed summary. With $N$ tokens and width $d$, exact equality over a field requires either $N$ score channels or $d^2$ summary channels. For even $N$ and $d$, arbitrarily accurate real approximations can use half the score width and three quarters of the summary width, with branch amplification of order the reciprocal error. For a combined result correct modulo $2^p$, allowing $b$ binary denominator bits in each branch changes the attainable dimensions. At score width $N/g$ with integer $g\ge2$ dividing $N$, we obtain the sharp minimum summary width $d^2-\lfloor d/g^{\lceil p/b\rceil}\rfloor^2$ for $b\ge1$. The proof uses both matrix supports at a sequence of moduli. All bounds concern coefficient representations. An implementation must separately pay for contractions, storage and intermediate precision.
+\end{abstract}
+
+\section{The two resources}
+
+For $q,w\in\mathbb F^d$ and $K,V\in\mathbb F^{N\times d}$ consider
+\begin{equation}\label{eq:scalar}
+             q^{\mathsf T} K^{\mathsf T} V w .
+\end{equation}
+The test vector $w$ lets us study every output coordinate of a linear-attention numerator. One can form $Kq$ and apply it to $V$, or precompute $K^{\mathsf T}V$ and apply $q$ to this summary. Associativity is central to linear attention~\cite{linear}. There is no softmax here. A kernel feature map, normalizing denominator, causal update or restriction to realized activations can change the problem.
+
+Write $M_d$ for $d$ by $d$ matrices. Regard the coefficients indexed by the query and test features as the input $X\in M_d$ of a linear map. In token-major order the target is
+\[
+       T(X)=I_N\otimes X .
+\]
+Indeed, inserting $X=qw^{\mathsf T}$ and contracting the two sides with the entries of $K$ and $V$ gives~\eqref{eq:scalar}. Such rank-one inputs span $M_d$. We allow arbitrary factors on the two sides of each term and write
+\begin{equation}\label{eq:hybrid}
+ \widehat T=U+S,\qquad U(X)=\sum_{i=1}^r A_i X B_i^{\mathsf T},
+ \qquad \rank S\le s ,
+\end{equation}
+where $A_i,B_i$ have size $Nd$ by $d$, and $S:M_d\to M_{Nd}$ is a linear map.
+
+
+For a rank-one test $X=qw^{\mathsf T}$, each term in $U$ factors into a bilinear function of $(q,K)$ times one of $(V,w)$. Each rank-one summand in $S$ instead pairs $(q,w)$ with $(K,V)$, so one scalar can be precomputed without the query. Thus $r$ counts score channels and $s$ counts cached summary channels. Neither number specifies the work required to form a channel. All matrices and maps are fixed independently of the inputs.
+
+\paragraph{Scope.}
+Products of shared indices and restrictions on allowed partitions occur in recent tensor geometry work~\cite{euclid,arith,peng}. In the equal-size case Peng's lower bound already gives a total exact count at least $d$ after the composite indices are separated~\cite{peng}. Our concern is simultaneous restrictions on both types of terms and the effect of the arithmetic model. The proof techniques include standard matrix contractions, bounded-rank subspaces~\cite{flanders} and a comparison between real and modular error. Related work on bilinear algorithms explicitly separates rank from numerical growth~\cite{dai}. We do not assert priority for the results below.
+
+\section{Exact and approximate resource bounds}
+
+\begin{proposition}\label{prop:exact}
+Over any field, equality $\widehat T=T$ is possible precisely when $r\ge N$ or $s\ge d^2$.
+\end{proposition}
+\begin{proof}
+If $s<d^2$, choose nonzero $X\in\ker S$. Then
+\[
+       N\rank X=\rank T(X)=\rank U(X)\le r\rank X .
+\]
+Conversely one can use $N$ separate embeddings of $X$ into diagonal blocks, or put the entire map $T$ of rank $d^2$ in the summary branch.
+\end{proof}
+
+Over the reals let $\|\cdot\|_{\rm HS}$ denote the Hilbert--Schmidt norm of a linear map between matrix spaces equipped with the Frobenius inner product. This is the Euclidean norm of the full coefficient array. Write
+\[
+  E=T-U-S,\qquad
+  \epsilon=\frac{\|E\|_{\rm HS}}{\|T\|_{\rm HS}},\qquad
+  \|T\|_{\rm HS}=\sqrt N\,d .
+\]
+It measures relative root mean square error of~\eqref{eq:scalar} under independent inputs with identity second moments in their respective vectorizations. It gives no pointwise guarantee on the outputs of a trained network.
+
+\begin{theorem}[Two simultaneous bounds]\label{thm:stack}
+For $0\le r\le N$ and $0\le s\le d^2$,
+\begin{equation}\label{eq:two}
+ \frac{r}{N}+\frac{s}{d^2}\ge1-\epsilon^2,\qquad
+ \left(\frac rN\right)^2+\frac{s}{d^2}\ge1-2\epsilon^2 .
+\end{equation}
+\end{theorem}
+\begin{proof}
+Choose $\ell=d^2-s$ orthonormal $X_i$ in $\ker S$ and put $M=[X_1\ \cdots\ X_\ell]$. The horizontal stack of the $T(X_i)$ is, up to permutation, $I_N\otimes M$. The stack of $U(X_i)$ has rank at most $rd$, since all its columns lie in the sum of the column spaces of the $A_j$. Its squared approximation error is at most $\epsilon^2Nd^2$. Completing the $X_i$ to an orthonormal basis of $M_d$ gives $MM^{\mathsf T}\preceq dI$. Thus the leading $rd$ squared singular values of the target stack sum to at most $rd^2$, while their total is $N\ell$. This proves the first bound.
+
+For the second put $m=rd/N$, $u=\lfloor m\rfloor$ and $t=m-u$. The singular values of $M$ occur $N$ times each in the target stack. Let $P$ act by one on its first $u$ left singular vectors, by $t$ on the next if present, and by zero on the rest. The best rank-$rd$ approximation bound gives
+\[
+ \sum_i\|(I-P)^{1/2}X_i\|_F^2\le\epsilon^2d^2 .
+\]
+The transposed stack similarly gives a contraction $Q$ on the right with the same trace $m$ and loss at most $\epsilon^2d^2$. Since $1-xy\le (1-x)+(1-y)$ for $x,y\in[0,1]$, their joint loss is at most the sum. Completing the basis once more yields
+\[
+  \ell-2\epsilon^2d^2\le
+  \sum_i\|P^{1/2}X_i Q^{1/2}\|_F^2
+  \le\operatorname{tr}(P)\operatorname{tr}(Q)=m^2.\qedhere
+\]
+\end{proof}
+
+\paragraph{A decision rule.}
+If the objective is a positive linear combination $A r/N+B s/d^2$, the first inequality gives a lower bound $\min(A,B)(1-\epsilon^2)$. Keeping a fraction $1-\epsilon^2$ of the terms on the cheaper pure route attains that bound up to integer rounding. The two pure expansions have orthogonal terms of equal norms within each expansion. A mixed representation is more interesting under simultaneous hard limits on the two resources. The second inequality then matters.
+
+
+\section{One integer controls two distinct kinds of precision}\label{sec:depth}
+
+Assume $1\le r<N$, $0\le s<d^2$. Set $\ell=d^2-s$ and define
+\begin{equation}\label{eq:depth}
+ t_0=d,\qquad t_{j+1}=\lfloor r t_j/N\rfloor,\qquad
+ J=\max\{j:t_j^2\ge\ell\}.
+\end{equation}
+The sequence decreases until zero, so $J$ is finite. We compare the following two questions.
+
+\paragraph{Real arithmetic.}
+Measure the amplification of the score branch by $u=\|U\|_{\rm op}/\sqrt N$, where the operator norm maps Frobenius inputs to Frobenius outputs. The target has operator norm $\sqrt N$. Minimize $u$ over~\eqref{eq:hybrid} at relative coefficient error at most $\epsilon$. A large value means that on some unit input the two branches must substantially cancel when their sum is accurate. The effect reaches rank-one tests. A unit Frobenius witness has sum of singular values at most $\sqrt d$. Expanding it in unit rank-one matrices shows that at least one has normalized amplification at least $u/\sqrt d$. A particular workload might never encounter such an input.
+
+\paragraph{Modular arithmetic.}
+Use rational factors. Let $\mathcal O=\mathbb Z_{(2)}$ be the rationals with odd denominator in lowest terms. Require, coefficient by coefficient,
+\begin{equation}\label{eq:grid}
+ U+S-T\in 2^p\mathcal O,\qquad 2^bU,\,2^bS\in\mathcal O,
+ \qquad p\ge1,\quad b\ge0 .
+\end{equation}
+Here $b$ bounds the power of two needed to clear the denominators of the two \emph{branch maps}. It is neither the bit length of every coefficient nor a mandatory packet width. The sum must give the correct residue modulo $2^p$ despite intermediate denominators. This is a different error model from real relative accuracy.
+
+\begin{theorem}[Common precision law]\label{thm:law}
+If $J=0$, the real error has a positive floor and modular accuracy is impossible for every $b$. For $J\ge1$, any family with $\epsilon\to0$ at fixed dimensions must have $u=\Omega(\epsilon^{-1/J})$. Every solution of~\eqref{eq:grid} requires $b\ge\lceil p/J\rceil$.
+
+If $r=N/g$ for an integer $g\ge2$, all these bounds are sharp in the following sense. For $J\ge1$,
+\begin{equation}\label{eq:rates}
+ \inf u=\Theta(\epsilon^{-1/J})\quad(\epsilon\downarrow0),
+ \qquad b_{\min}=\lceil p/J\rceil.
+\end{equation}
+Equivalently, at any $b\ge1$ the least admissible modular summary width is
+\begin{equation}\label{eq:mod}
+             s_{\min}=d^2-\left\lfloor d/g^{\lceil p/b\rceil}\right\rfloor^2 .
+\end{equation}
+\end{theorem}
+
+The common idea is to follow the part of the input annihilated by the summary map. Its horizontal and vertical supports cannot contract indefinitely. In the real model we count singular directions lost in successive truncations. In the modular model we count directions visible at successive powers of two.
+
+\subsection{Real lower bound}\label{sec:real}
+
+Take the orthonormal kernel matrices and horizontal stack $M$ of Theorem~\ref{thm:stack}. Write $e_t(M)$ for the Frobenius distance from $M$ to matrices of rank at most $t$. A best rank-$t$ approximation to $M$ consists of matrix blocks $X'_i$ whose columns jointly span at most $t$ dimensions. The stack of $U(X'_i)$ therefore has rank at most $rt$. Its distance to the target stack is at most
+\[
+             \sqrt N\bigl(d\epsilon+u e_t(M)\bigr).
+\]
+This follows by applying the operator norm to the discarded parts of all blocks, then adding the error on $\ker S$. Put $f(t)=\lfloor rt/N\rfloor$. The $N$ copies of each singular value of $M$ in the target imply
+\begin{equation}\label{eq:real}
+ e_{f(t)}(M)\le \omega\bigl(d\epsilon+u e_t(M)\bigr),
+ \qquad \omega=\sqrt{N/\gcd(N,r)} .
+\end{equation}
+Indeed, after $rt$ singular values have been kept, at least $\gcd(N,r)$ copies remain of the first partially or wholly omitted singular value, and all later copies remain. The same argument applies to $M'=[X_1^{\mathsf T}\ \cdots\ X_\ell^{\mathsf T}]$.
+
+Since $e_d=0$, after $J+1$ steps either tail is at most $\omega d\epsilon\sum_{i=0}^J(\omega u)^i$. Projecting onto the leading $t_{J+1}$ directions on each side captures at most $t_{J+1}^2$ squared mass from the orthonormal family. The loss is at most the sum of the squared tails. Hence
+\begin{equation}\label{eq:finite-real}
+ 0<\ell-t_{J+1}^2
+  \le 2\omega^2 d^2\epsilon^2
+             \left(\sum_{i=0}^J(\omega u)^i\right)^2 .
+\end{equation}
+This proves the asserted real lower bounds. For example, at $r=N/2$ and $s=3d^2/4$ with even dimensions, $J=1$ and $u\ge(\sqrt3/(8\epsilon)-1)/\sqrt2$. This constant is independent of $N$ and $d$.
+
+\subsection{Modular lower bound}\label{sec:modular}
+
+For a matrix $M$ over $\mathcal O$, use invertible row and column operations over $\mathcal O$ to diagonalize it with nonzero diagonal entries powers of two. Such a reduction is obtained by choosing an entry with smallest power of two, removing its odd unit and eliminating its row and column. Write $\sigma_k(M)$ for the number of diagonal exponents strictly below $k$. Two elementary facts suffice.
+
+\begin{enumerate}
+\item Dropping exponents at least $k$ gives a rational rank-$\sigma_k(M)$ matrix congruent to $M$ modulo $2^k$ after undoing the operations.
+\item Any matrix over $\mathcal O$ congruent to $M$ modulo $2^k$ has rational rank at least $\sigma_k(M)$. Apply the same operations, take the leading visible square block, and divide each row by its diagonal power. The result reduces to the identity modulo two.
+\end{enumerate}
+Equivalently, $\sigma_k$ is the least rational rank of a representative at that modulus. These facts also show that $\sigma_k(I_N\otimes M)=N\sigma_k(M)$.
+
+Choose $\ell$ matrices $X_i$ in $\ker S$ over $\mathcal O$ independent modulo two. To see that this is possible, clear denominators in the constraint matrix of $S$ and use the same diagonal reduction. The free input columns in the resulting basis span its rational kernel and stay independent on reduction. As before let $M,M'$ be the two stacks. Truncate $M$ modulo $2^{k+b}$ to rational rank $\sigma_{k+b}(M)$ with blocks $X'_i$. Although they may leave the kernel, $U(X'_i)$ agrees with $U(X_i)$ modulo $2^k$ by the denominator bound. On the original kernel $U(X_i)$ agrees with $T(X_i)$ modulo $2^p$. Thus for $1\le k\le p$,
+\begin{equation}\label{eq:valuation}
+                 N\sigma_k(M)\le r\sigma_{k+b}(M).
+\end{equation}
+The left side is the minimum possible rank of a representative of the target stack. The right side bounds the rank of the stack of $U(X'_i)$ by its common column space. The transpose argument gives the same inequality for $M'$.
+
+For $b=0$ this forces both visible ranks at $k=1$ to vanish, contradicting $\ell>0$. For $b>0$ start at $k=1$ and iterate in steps of $b$ for $L=\lceil p/b\rceil$ steps. The last left index is $1+(L-1)b\le p$, and both final ranks are at most $d$. Working backward in~\eqref{eq:valuation} gives
+\[
+           \ell\le\sigma_1(M)\sigma_1(M')\le t_L^2.
+\]
+The first inequality follows from independence modulo two and containment of the reduced matrices in the product of their column and row spaces. Consequently $L\le J$, proving the modular lower bound.
+
+\subsection{One construction for both models}\label{sec:construction}
+
+Let $g=N/r$ be integral. Choose $L\ge1$ and $m=\lfloor d/g^L\rfloor\ge1$. Divide the first $mg^L$ features into $g^L$ blocks of size $m$. Ignore any remaining coordinates in the construction of $U$. Define the depth $e(i)$ of block $i$ to be the least $j\ge0$ with $i\le g^j$. For a nonzero parameter $\delta$ embed $H\in M_m$ by
+\begin{equation}\label{eq:C}
+ C_\delta(H)=\operatorname{diag}\bigl(\delta^{e(1)}H,\ldots,
+                         \delta^{e(g^L)}H,0_{\rm pad}\bigr).
+\end{equation}
+Use the projection $P_\delta(X)=C_\delta(X_{11})$, where $X_{11}$ is the leading $m$ by $m$ block. Set $S=(T-U)(I-P_\delta)$. Since this projection has rank $m^2$, the summary width is at most $d^2-m^2$.
+
+Split the $N$ tokens into $r$ disjoint groups of $g$ tokens. One term $A X B^{\mathsf T}$ serves each group. For every $i\le g^{L-1}$ and token $j\in\{1,\ldots,g\}$ of this group, send the coordinates of source block $a=g(i-1)+j$ to block $i$ of token $j$ in both factors. Use coefficient one in $B$ and $\delta^{e(i)-e(a)}$ in $A$. The exponent is zero for $a=1$ and $-1$ otherwise. All unused entries vanish.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,x=1.45cm,y=1cm]
+\foreach \x/\lab in {0/H,1.7/\delta H,3.4/\delta^2 H,5.1/\delta^2 H}{
+ \node[draw,minimum width=1.55cm,minimum height=.56cm] at (\x,1.65) {$\lab$};}
+\foreach \x/\lab in {0/H,1.7/H,3.4/\delta H,5.1/\delta H}{
+ \node[draw,minimum width=1.55cm,minimum height=.56cm] at (\x,0) {$\lab$};}
+\foreach \x/\lab in {0/1,1.7/\delta^{-1},3.4/\delta^{-1},5.1/\delta^{-1}}{
+ \draw[->] (\x,1.33)--(\x,.32) node[midway,right] {$\lab$};}
+\node[anchor=east] at (-.62,1.65){Source};
+\node[anchor=east] at (-.62,0){Output};
+\foreach \x/\lab in {0/{1,1},1.7/{2,1},3.4/{1,2},5.1/{2,2}}{
+ \node[below] at (\x,-.31){$(\lab)$};}
+\end{tikzpicture}
+\caption{One term with $g=2$ and $L=2$ on the embedded subspace. The labels below each result are (token, feature block). Output blocks 3 and 4 are omitted. On this subspace both omitted blocks would be $\delta^2 H$ for every token.}
+\label{fig:blocks}
+\end{figure}
+
+On $C_\delta(H)$ distinct sources have zero cross blocks. The result is exactly $I_N\otimes C_\delta(H)$ on the first $g^{L-1}$ blocks of each token and zero elsewhere. All omitted nonpadding blocks have depth $L$. Since $T-U-S=(T-U)P_\delta$, this calculation determines the error for every input, including all off-diagonal blocks.
+
+Over the reals take $L=J$ and $0<\delta\le1$. The relative error and amplification satisfy
+\[
+ \frac{\|T-U-S\|_{\rm HS}}{\sqrt N d}
+ =\frac{m\sqrt{g^L-g^{L-1}}}{d}\,\delta^L
+ \le\delta^L,\qquad u\le\frac{\delta^{-1}}{\sqrt g}.
+\]
+The norm bound uses the disjoint token supports and the injective coordinate placement within each term. Taking $\delta=\epsilon^{1/J}$ proves achievability.
+
+For the modular model put $L=\lceil p/b\rceil$ and $\delta=2^b$. The error is divisible by $2^{bL}$, while the projection has integral entries and both branches have denominator exponent at most $b$. If $m=0$, set $U=0$, $S=T$. Since $t_L=\lfloor d/g^L\rfloor$, the lower bound is attained. This completes Theorem~\ref{thm:law}.
+
+
+\section{An obstruction when the score width does not divide the token count}
+
+The recurrence does not always characterize the attainable widths. A determinant can exclude an additional range of approximations at fixed dimensions. We give a proof because the distinction between a lower bound and an attainable minimum is important for representation search.
+
+\begin{theorem}[Divisibility]\label{thm:div}
+Suppose $1\le r<N$, $m=rd/N$ is an integer, and $r$ does not divide $N$. A sequence of real representations~\eqref{eq:hybrid} at fixed widths with error tending to zero requires
+\begin{equation}\label{eq:gap}
+                       s\ge d^2-m^2+m .
+\end{equation}
+\end{theorem}
+\begin{proof}
+Write $\ell=d^2-s$ and suppose $\ell>m^2-m$. Select an $\ell$-plane in the kernel of every summary map. The columns of every score output for a given representation lie in a common space of dimension at most $rd$, and the same holds for its rows. Enlarge these two spaces to $rd$-planes. By compactness pass to a subsequence on which all three orthogonal projectors converge. Denote the limiting kernel plane by $L$.
+
+For each $X\in L$ its projections onto the selected kernel planes converge to $X$. The score outputs on those projections converge to $I_N\otimes X$, since the summary vanishes there and the full error tends to zero. If $P,Q$ are the joint column and row spans of $L$, then $N\dim P,N\dim Q\le rd$ by the limiting output spaces. Thus both dimensions are at most $m$, and both equal $m$ since $\ell>m(m-1)$. With fixed bases in these spaces, identify $L$ with a subspace of $M_m$ of codimension less than $m$.
+
+We need a pencil $H+zuv^{\mathsf T}$ in this subspace with invertible $H$ and $v^{\mathsf T}H^{-1}u\ne0$. First, the subspace contains an invertible matrix by the bounded-rank dimension bound~\cite{flanders}. For completeness, if the maximum rank were $a<m$, change bases to put a maximizing element in the form $\operatorname{diag}(I_a,0)$. For any other member with blocks $A,B,C,D$, perturb the maximizing element by a scalar multiple of that member. The Schur complement vanishes and its first two coefficients give $D=0$ and $CB=0$. If $\mathcal B$ is the space of possible $B$ blocks, the $C$ blocks at $B=0$ annihilate $\mathcal B$ under the trace pairing by polarization. Therefore the dimension is at most $a^2+\dim\mathcal B+a(m-a)-\dim\mathcal B=am$, a contradiction.
+
+Normalize the subspace to contain the identity by fixed left multiplication. There exists a coordinate vector $u$ such that $Lu=\R^m$, for otherwise one independent constraint on each column would give codimension at least $m$. There is a nonzero $v$ with $uv^{\mathsf T}\in L$ since fewer than $m$ linear conditions constrain it. If $v^{\mathsf T}H^{-1}u$ vanished at every invertible $H\in L$, differentiation at $I_m$ along $X\in L$ would imply $v^{\mathsf T}Xu=0$ for every $X$, a contradiction. This proves the pencil assertion. Undoing the fixed normalization preserves the property that the pencil determinant has a simple zero.
+
+Project this pencil, embedded back into $M_d$, onto the selected kernel plane at each step, obtaining a linear pencil $C_i(z)$. Compress the corresponding score outputs to the $P,Q$ coordinates at every token. They converge coefficientwise to $I_N\otimes(H+zuv^{\mathsf T})$. Each compressed output has the form
+\[
+       M_i (I_r\otimes C_i(z)) L_i^{\mathsf T},
+\]
+with $M_i,L_i$ square since $Nm=rd$. The determinant divided by its value at zero is therefore $g_i(z)^r$ with $g_i(0)=1$ and degree at most $d$ for $g_i$, for all sufficiently large $i$. These powers converge to $(1+\alpha z)^N$ with $\alpha=v^{\mathsf T}H^{-1}u\ne0$. The coefficient of $z^j$ in $g_i^r$ is $r$ times the coefficient in $g_i$ plus a polynomial in lower coefficients. Induction gives coefficientwise convergence of the bounded-degree $g_i$ to a polynomial $g$. The root multiplicity in $g^r$ must be divisible by $r$, contradicting the multiplicity $N$.
+\end{proof}
+
+\subsection{A small sharp example}
+
+Take $N=d=3$ and $r=2$, giving $m=2$. The second inequality in~\eqref{eq:two} only forces $s\ge5$ in the limit. Theorem~\ref{thm:div} forces $s\ge7$. The latter is attained in the limit. For $\delta>0$ let
+\[
+ C_\delta(h)=
+ \begin{pmatrix}
+ h_1&0&0\\
+ h_2&0&0\\
+ 0&\delta h_1&\delta h_2
+ \end{pmatrix},\qquad
+ J_i:\R^3\to\R^9
+\]
+where $J_i$ inserts a feature vector into token $i$. For $i=1,2$ use
+\[
+ A_i=J_i(e_1 e_1^{\mathsf T}+e_2e_2^{\mathsf T})
+                 +\delta^{-1}J_3 e_i e_3^{\mathsf T},\qquad
+ B_i=J_i e_1e_1^{\mathsf T}+J_3e_1e_{i+1}^{\mathsf T}.
+\]
+Direct substitution gives $U(C_\delta(h))=I_3\otimes((h_1,h_2,0)^{\mathsf T}e_1^{\mathsf T})$. Use $P_\delta(X)=C_\delta((X_{11},X_{21})^{\mathsf T})$ and $S=(T-U)(I-P_\delta)$. Then $s\le7$ and $\epsilon=\sqrt2\,\delta/3$. Thus the exact minimum summary width for arbitrarily small error is seven. At zero error Proposition~\ref{prop:exact} requires nine.
+
+\section{Implications for implementation}
+
+\subsection{What a width budget buys}
+
+At $N=d=128$, fix $r=64$. Table~\ref{tab:grid} uses Theorem~\ref{thm:law} to price a combined result correct modulo $2^{16}$. The integer $b$ is the denominator budget in~\eqref{eq:grid}. It does not denote a GPU datatype.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact minimum summary width at half the score width. The uncompressed summary has 16,384 channels.}
+\label{tab:grid}
+\vspace{4pt}\small
+\begin{tabular*}{.90\linewidth}{@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+$b$ & $\lceil16/b\rceil$ & $s_{\min}$ & Channels saved\\
+\midrule
+2 &8&16,384&0\\
+4 &4&16,320&64\\
+8 &2&15,360&1,024\\
+16&1&12,288&4,096\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The real counterpart also has a direct reading. Keeping 12,288 summary channels at this score width gives $J=1$. Keeping 15,360 gives $J=2$. As the allowed relative coefficient error shrinks, the minimum amplification for the first design is of order $1/\epsilon$ and for the second of order $1/\sqrt\epsilon$. A designer can exchange summary storage for less cancellation. The constants and the conditioning of the internal factorization still matter.
+
+For the explicit modular construction, the summary can be encoded using the entries outside the leading block of $(I-P_\delta)X$. The scaled score factors and summary decoder can be chosen integral by multiplying one side by $2^b$. Evaluating the common-scaled sum modulo $2^{p+b}$ and dividing its divisible representative by $2^b$ suffices to recover the required residue. This is one implementation. No lower bound on transmitted bits follows from it. For instance, when two scalar branches sum to an ordinary integer, taking the floor of one and the ceiling of the other preserves that sum exactly. An implementation may exploit this before transport.
+
+\subsection{What the tensor geometry contributes}
+
+Arithmetic tensor geometry treats small norm errors and divisibility errors on shared indices in a common framework~\cite{arith}. Here the comparison led us to track the two supports at successive resolutions. The sharp result above is proved by ordinary singular-value and elementary-divisor arguments. It does not invoke a spectral theorem from that preprint.
+
+A direct application gives a useful comparison. Place the four sites $(q,K,V,w)$ around a rectangle of half-width $x$ and half-height $y$, with $q,K$ on the left and $q,w$ on top. The target consists of labels of sizes $d,N,d$ on the consecutive edges of this path. Its price is $4y\log_2 d+2x\log_2 N$. For the score term put the two rank factors at $K,V$. For the summary term use the midpoints of the top and bottom edges. Applying the direct-sum and correlation bounds of~\cite{euclid,arith} with half-perimeter $2(x+y)$ gives, for $r,s>0$ and squared coefficient cosine $F$ of a nonzero approximation,
+\[
+ F\le (r/N)^{x/(x+y)}
+       +d^{\,2x/(x+y)}(s/d^2)^{y/(x+y)}.
+\]
+Indeed the score route replaces the horizontal $N$ wire by $r$. The summary route pays $2x\log_2 d+2x\log_2(Nd)+2y\log_2 s$. At $(r/N,s/d^2)=(1/2,3/4)$ the displayed upper bound exceeds one for every $x,y>0$. The direct comparison is silent there. The support calculation distinguishes exact equality, limiting approximation and the denominator needed for a prescribed modulus.
+
+\subsection{Tests and limits}
+
+A proposed kernel should report the cost of preparing the summary, updating it per token, evaluating both branches and combining them. Compare against both pure orders, direct truncation, and mixtures across independent queries. Hold cache residency, accuracy and reuse length fixed. Track peak storage, the cost of transforming the token features, the maximum branch magnitude and the residual after summation. Different precision formats should be tested at the same downstream acceptance criterion. Separate arithmetic costs from transfer costs, and test whether the two routes really have independent resources.
+
+The companion \texttt{linear\_check.c} uses integer arithmetic for the cases $N=d=2$ and $N=d=3$ with $r=d-1$. It checks the images of basis matrices, the projected subspaces, the error formulas and congruence for $p=1,\ldots,8$. It also checks the orthogonal projection variant. A separate program, \texttt{hierarchy\_check.c}, tests the construction of Section~\ref{sec:construction} at two and three levels with and without padding. No hardware performance was measured. A reduction in one of the two dimensions can be outweighed by a costly factorization or additional reads. The present result specifies a representation that is possible, a representation that is excluded and the precision penalty separating them.
+
+\begin{thebibliography}{9}
+\small\setlength{\itemsep}{4pt}
+\bibitem{linear} A.~Katharopoulos, A.~Vyas, N.~Pappas, and F.~Fleuret.
+\papertitle{https://arxiv.org/abs/2006.16236}{Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention}. ICML, 2020.
+\bibitem{euclid} OpenAI.
+\papertitle{https://mathcommunity.github.io/oai-math-revised/papers/Euclidean-geometry-in-the-asymptotic-spectrum-of-tensors-November-24-2026/paper.pdf}{Euclidean Geometry in the Asymptotic Spectrum of Tensors}. Preprint, November 2026.
+\bibitem{arith} OpenAI.
+\papertitle{https://github.com/openai/math/blob/main/preprints/Arithmetic-tensor-geometry-December-11-2026/build/main.tex}{Arithmetic Tensor Geometry}. Preprint, December 2026. See the results on modular approximation and correlation with shared labels.
+\bibitem{peng} X.~Peng.
+\papertitle{https://hexagonmath.org/pdf/2611.01470v1}{Restricted Partition Rank of Products of Diagonal Tensors}. Preprint, Hexagon 2611.01470v1, 2026. Theorem 1 and Lemma 4.
+\bibitem{flanders} H.~Flanders.
+\papertitle{https://doi.org/10.1112/jlms/s1-37.1.10}{On Spaces of Linear Transformations with Bounded Rank}. Journal of the London Mathematical Society 37, 10--16, 1962.
+\bibitem{dai} Z.~Dai and L.-H.~Lim.
+\papertitle{https://arxiv.org/abs/2207.08769}{Numerical Stability and Tensor Nuclear Norm}. arXiv:2207.08769, 2022.
+\end{thebibliography}
+\end{document}
