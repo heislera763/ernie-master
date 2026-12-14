@@ -486,6 +486,10 @@ void Ernie55Engine::init(const std::string& model_dir, int max_context, bool cap
     });
 
     kv_mgr_.init(max_slots_, num_kv_pages_, kv_[0].max_pages_per_seq, kMaxPrefixSnapshots);
+    kv_active_pages_metric_.store(0, std::memory_order_relaxed);
+    kv_cached_pages_metric_.store(0, std::memory_order_relaxed);
+    kv_free_pages_metric_.store(num_kv_pages_, std::memory_order_relaxed);
+    snaps_used_metric_.store(0, std::memory_order_relaxed);
 
     std::printf("[ernie55-volta] Per-GPU VRAM: weights=%.2f GiB | kv=%.2f GiB (%d pages = %d tok, %d slots, %d snaps) | scratch=%.2f GiB | total=%.2f / %.2f GiB\n",
                 weights_[0].arena.used() / double(1ULL << 30),
@@ -1738,6 +1742,14 @@ void Ernie55Engine::scheduler_loop() {
     std::unordered_set<uint64_t> inflight_cold_leaders;
     int consecutive_prefills = 0;
 
+    auto publish_kv_metrics = [&]() {
+        auto u = kv_mgr_.usage_stats();
+        kv_active_pages_metric_.store(u.active_pages, std::memory_order_relaxed);
+        kv_cached_pages_metric_.store(u.cached_pages, std::memory_order_relaxed);
+        kv_free_pages_metric_.store(u.free_pages, std::memory_order_relaxed);
+        snaps_used_metric_.store(u.snapshots_used, std::memory_order_relaxed);
+    };
+
     auto finish_seq = [&](const std::shared_ptr<ActiveSeq>& seq, const std::string& reason) {
         if (seq->stats.finish_reason.empty()) seq->stats.finish_reason = reason;
         seq->stats.generated_tokens = seq->emitted;
@@ -1754,6 +1766,7 @@ void Ernie55Engine::scheduler_loop() {
             if (seq->block0_hash != 0) inflight_cold_leaders.erase(seq->block0_hash);
             kv_mgr_.release_slot(seq->slot_id);
             seq->slot_id = -1;
+            publish_kv_metrics();
         }
         if (seq->req.on_done) seq->req.on_done();
         seq->promise.set_value(seq->stats);
@@ -1772,6 +1785,11 @@ void Ernie55Engine::scheduler_loop() {
             return (up_to_toks >= end_pos) &&
                    ((up_to_toks - end_pos) <= (kSlotHcaSwaRingSlots - kSwaWindow));
         };
+
+        // Recycle any superseded linear prior-turn snapshot on this conversation before saving a deeper end_blk!
+        if (allow_end_snap && end_blk > seq->sys_snap_blk && ring_intact_at(end_blk)) {
+            kv_mgr_.recycle_prior_turn_snapshots(seq->slot_id, seq->sys_snap_blk, end_blk);
+        }
 
         for (int b = seq->committed_blocks; b < full_blks; ++b) {
             const bool want_snap = ring_intact_at(b) && (
@@ -1812,6 +1830,7 @@ void Ernie55Engine::scheduler_loop() {
                 CHECK_CUDA(cudaStreamSynchronize(g.compute_stream));
             });
         }
+        publish_kv_metrics();
     };
 
     while (true) {
@@ -1821,18 +1840,21 @@ void Ernie55Engine::scheduler_loop() {
             if (prefilling.empty() && decoding.empty()) {
                 if (reset_cache_requested_) {
                     kv_mgr_.clear_unpinned_cache();
+                    publish_kv_metrics();
                     reset_cache_requested_ = false;
                     idle_cv_.notify_all();
                 }
                 if (pending_q_.empty() && !sched_stop_) {
                     active_reqs_metric_.store(0, std::memory_order_relaxed);
                     queued_reqs_metric_.store(0, std::memory_order_relaxed);
+                    publish_kv_metrics();
                     rt_.set_active_spin(false);
                     sched_cv_.wait(lk, [&] {
                         return !pending_q_.empty() || sched_stop_ || reset_cache_requested_;
                     });
                     if (reset_cache_requested_) {
                         kv_mgr_.clear_unpinned_cache();
+                        publish_kv_metrics();
                         reset_cache_requested_ = false;
                         idle_cv_.notify_all();
                     }
@@ -1936,6 +1958,7 @@ void Ernie55Engine::scheduler_loop() {
             }
             queued_reqs_metric_.store(static_cast<int>(pending_q_.size()), std::memory_order_relaxed);
             active_reqs_metric_.store(static_cast<int>(prefilling.size() + decoding.size()), std::memory_order_relaxed);
+            publish_kv_metrics();
             lk.unlock();
 
             // Batch ALL admitted slots' page-table H2D + SWA snapshot restores in ONE single 8-GPU barrier!
@@ -2273,6 +2296,7 @@ void Ernie55Engine::scheduler_loop() {
             }
             if (static_cast<int>(kv_mgr_.slot_pages(seq->slot_id).size()) != prev_pages) {
                 sync_slot_page_table(seq->slot_id);
+                publish_kv_metrics();
             }
             active_wave.push_back(seq);
         }

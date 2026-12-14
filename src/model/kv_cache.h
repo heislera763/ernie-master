@@ -180,6 +180,61 @@ public:
         blocks_.clear();
     }
 
+    struct KvUsageStats {
+        int total_pages = 0;
+        int active_pages = 0;   // pinned by currently running slots (ref_count > 0)
+        int cached_pages = 0;   // unpinned warm prefix-cache pages (evictable!)
+        int free_pages = 0;     // completely free pages
+        int snapshots_used = 0; // active SWA snapshot slots
+        int snapshots_max = 0;
+        int active_slots = 0;
+    };
+
+    KvUsageStats usage_stats() const {
+        KvUsageStats st{};
+        st.total_pages = num_pages_;
+        st.snapshots_max = max_snapshots_;
+        for (int p = 0; p < num_pages_; ++p) {
+            if (ref_count_[p] > 0) {
+                ++st.active_pages;
+            } else if (page_to_key_[p] != 0) {
+                ++st.cached_pages;
+            } else {
+                ++st.free_pages;
+            }
+        }
+        for (uint64_t k : snap_owner_key_) {
+            if (k != 0) ++st.snapshots_used;
+        }
+        for (const auto& s : slots_) {
+            if (s.in_use) ++st.active_slots;
+        }
+        return st;
+    }
+
+    // Recycle any superseded intermediate linear turn snapshot inside [sys_snap_blk + 1, new_end_blk)
+    // so a multi-turn conversation only retains its latest turn snapshot (plus shared branching roots)!
+    void recycle_prior_turn_snapshots(int slot_id, int sys_snap_blk, int new_end_blk) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        const auto& sl = slots_[slot_id];
+        const int start_b = std::max(0, sys_snap_blk + 1);
+        const int stop_b = std::min(new_end_blk, static_cast<int>(sl.block_keys.size()));
+        for (int b = start_b; b < stop_b; ++b) {
+            uint64_t key = sl.block_keys[b];
+            if (key == 0) continue;
+            auto it = blocks_.find(key);
+            if (it == blocks_.end()) continue;
+            // Keep shared branching prefixes (child_count > 1); recycle linear superseded turn snapshots!
+            if (it->second.snap_id >= 0 && it->second.child_count <= 1) {
+                int old_sid = it->second.snap_id;
+                snap_owner_key_[old_sid] = 0;
+                snap_last_used_[old_sid] = 0;
+                snap_has_draft_[old_sid] = 0;
+                it->second.snap_id = -1;
+            }
+        }
+    }
+
     int max_slots() const { return max_slots_; }
     int num_pages() const { return num_pages_; }
     int free_or_evictable_pages() const {

@@ -115,7 +115,7 @@ constexpr int kPageSize               = 128;    // Exact 1:1 match with HCA kCom
 constexpr int kMaxActiveSlots         = 64;     // Up to 64 concurrent in-flight sequences
 constexpr int kMaxDecodeBatch         = 64;     // Batched decode up to B = 64 (CUDA-graphed!)
 constexpr int kDsparkMaxSlots         = 8;      // DSpark draft ring slots (slots 0..7)
-constexpr int kMaxPrefixSnapshots     = 32;     // Cached 128-tok HCA+Draft SWA prefix snapshots
+constexpr int kMaxPrefixSnapshots     = 64;     // 64 x 5 MiB cached 128-tok HCA+Draft SWA prefix snapshots
 constexpr int kHcaSwaRingSlots        = 2048;   // Legacy single-slot ring size (unit tests)
 constexpr int kSlotHcaSwaRingSlots    = 256;    // Compact per-slot HCA SWA ring (>= 128 + 8)
 constexpr int kHcaCompRingSlots       = 256;    // 2x128 ring (zero speculative verify collision!)

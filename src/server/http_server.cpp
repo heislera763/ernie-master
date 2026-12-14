@@ -486,6 +486,12 @@ bool HttpServer::handle_health(int client_fd, bool keep_alive) {
                       {"max_context", engine_.max_context()},
                       {"max_slots", engine_.max_slots()},
                       {"kv_token_capacity", engine_.kv_token_capacity()},
+                      {"kv_tokens_active", engine_.kv_tokens_active()},
+                      {"kv_tokens_cached", engine_.kv_tokens_cached()},
+                      {"kv_tokens_available", engine_.kv_tokens_available()},
+                      {"kv_utilization", engine_.kv_utilization()},
+                      {"prefix_snapshots_used", engine_.prefix_snapshots_used()},
+                      {"prefix_snapshots_max", engine_.prefix_snapshots_max()},
                       {"active_requests", engine_.active_requests()},
                       {"queued_requests", engine_.queued_requests()}},
                      keep_alive);
@@ -518,6 +524,12 @@ bool HttpServer::handle_metrics(int client_fd, bool keep_alive) {
         << "ernie55_queued_requests " << engine_.queued_requests() << "\n"
         << "ernie55_max_slots " << engine_.max_slots() << "\n"
         << "ernie55_kv_token_capacity " << engine_.kv_token_capacity() << "\n"
+        << "ernie55_kv_tokens_active " << engine_.kv_tokens_active() << "\n"
+        << "ernie55_kv_tokens_cached " << engine_.kv_tokens_cached() << "\n"
+        << "ernie55_kv_tokens_available " << engine_.kv_tokens_available() << "\n"
+        << "ernie55_kv_utilization " << engine_.kv_utilization() << "\n"
+        << "ernie55_prefix_snapshots_used " << engine_.prefix_snapshots_used() << "\n"
+        << "ernie55_prefix_snapshots_max " << engine_.prefix_snapshots_max() << "\n"
         << "ernie55_prompt_tokens_total " << total_prompt_tokens_.load() << "\n"
         << "ernie55_cached_prefix_tokens_total " << total_cached_tokens_.load() << "\n"
         << "ernie55_generated_tokens_total " << total_gen_tokens_.load() << "\n"

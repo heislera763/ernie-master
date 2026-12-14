@@ -242,6 +242,20 @@ public:
     int max_slots() const { return max_slots_; }
     int num_kv_pages() const { return num_kv_pages_; }
     int kv_token_capacity() const { return num_kv_pages_ * kPageSize; }
+    int kv_tokens_active() const { return kv_active_pages_metric_.load(std::memory_order_relaxed) * kPageSize; }
+    int kv_tokens_cached() const { return kv_cached_pages_metric_.load(std::memory_order_relaxed) * kPageSize; }
+    int kv_tokens_available() const {
+        return (kv_free_pages_metric_.load(std::memory_order_relaxed) +
+                kv_cached_pages_metric_.load(std::memory_order_relaxed)) * kPageSize;
+    }
+    double kv_utilization() const {
+        return (num_kv_pages_ > 0)
+                   ? (static_cast<double>(kv_active_pages_metric_.load(std::memory_order_relaxed)) /
+                      static_cast<double>(num_kv_pages_))
+                   : 0.0;
+    }
+    int prefix_snapshots_used() const { return snaps_used_metric_.load(std::memory_order_relaxed); }
+    int prefix_snapshots_max() const { return kMaxPrefixSnapshots; }
     int active_requests() const { return active_reqs_metric_.load(std::memory_order_relaxed); }
     int queued_requests() const { return queued_reqs_metric_.load(std::memory_order_relaxed); }
     void set_active_spin(bool active) { rt_.set_active_spin(active); }
@@ -278,6 +292,10 @@ private:
     std::deque<std::shared_ptr<ActiveSeq>> pending_q_;
     std::atomic<int> active_reqs_metric_{0};
     std::atomic<int> queued_reqs_metric_{0};
+    std::atomic<int> kv_active_pages_metric_{0};
+    std::atomic<int> kv_cached_pages_metric_{0};
+    std::atomic<int> kv_free_pages_metric_{0};
+    std::atomic<int> snaps_used_metric_{0};
 
     void start_scheduler_locked();
     void stop_scheduler();
