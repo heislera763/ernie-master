@@ -287,9 +287,9 @@ void init_engine_scratch(EngineScratch& sc, int max_T, int max_ctx, int max_slot
 
     sc.full_logits_fp32  = sc.arena.alloc<float>(kVocabSize);
 
-    CHECK_CUDA(cudaHostAlloc(&sc.h_tokens,     static_cast<size_t>(max_T) * sizeof(int32_t), cudaHostAllocDefault));
-    CHECK_CUDA(cudaHostAlloc(&sc.h_pos,        static_cast<size_t>(max_T) * sizeof(int32_t), cudaHostAllocDefault));
-    CHECK_CUDA(cudaHostAlloc(&sc.h_slots,      static_cast<size_t>(max_T) * sizeof(int32_t), cudaHostAllocDefault));
+    CHECK_CUDA(cudaHostAlloc(&sc.h_tokens,     static_cast<size_t>(kNumPingPongSlots) * max_T * sizeof(int32_t), cudaHostAllocDefault));
+    CHECK_CUDA(cudaHostAlloc(&sc.h_pos,        static_cast<size_t>(kNumPingPongSlots) * max_T * sizeof(int32_t), cudaHostAllocDefault));
+    CHECK_CUDA(cudaHostAlloc(&sc.h_slots,      static_cast<size_t>(kNumPingPongSlots) * max_T * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&sc.h_out_ids,    (kMaxDecodeBatch + 16) * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&sc.h_row_params, kMaxDecodeBatch * sizeof(RowSampleParam), cudaHostAllocDefault));
 }
@@ -434,6 +434,7 @@ void Ernie55Engine::sync_slot_page_table(int slot_id) {
         std::memcpy(kv.h_page_table + row_off, pages.data(), n * sizeof(int32_t));
         CHECK_CUDA(cudaMemcpyAsync(kv.d_page_table + row_off, kv.h_page_table + row_off,
                                    n * sizeof(int32_t), cudaMemcpyHostToDevice, g.compute_stream));
+        CHECK_CUDA(cudaStreamSynchronize(g.compute_stream));
     });
 }
 
@@ -942,9 +943,10 @@ void Ernie55Engine::run_target_layer(int rank, int layer_id, int T, int mb_slot,
         linear_fp16_out_fp16(m.x_norm, a.wqkv_a, m.qkv_a, T, kHcaQLoraRank + kHcaHeadDim, kHiddenSize, cb, st);
         rmsnorm_strided_fp16_kernel<<<T, 256, 0, st>>>(
             m.qkv_a, a.q_norm, m.q_a_norm, T, kHcaQLoraRank, kHcaQLoraRank + kHcaHeadDim, kRmsNormEps);
-        fused_kv_norm_rope_store_hca_paged(m.qkv_a + kHcaQLoraRank, a.kv_norm, mw.rope_hca_cs,
-                                           m.slot_ids, m.positions, hkv.swa_ring, T,
-                                           kHcaQLoraRank + kHcaHeadDim, kSlotHcaSwaRingSlots, st);
+        // Stage flat prefill KV (ring_mask=-1) so spans > 256 never wrap slot_swa before Grouped-32 reads it!
+        fused_kv_norm_rope_store_hca(m.qkv_a + kHcaQLoraRank, a.kv_norm, mw.rope_hca_cs,
+                                     m.positions, sc.hca_sc.prefill_kv, T,
+                                     kHcaQLoraRank + kHcaHeadDim, -1, st);
         linear_fp16_out_fp32(m.x_norm, a.comp_wkv_gate, m.comp_buf, T, 2 * kHcaHeadDim, kHiddenSize, cb, st);
         hca_c128_compress_and_store_paged(m.comp_buf, a.comp_ape, a.comp_norm, mw.rope_hca_cs,
                                           m.slot_ids, m.positions, hkv, T, spans, num_spans, st);
@@ -1199,9 +1201,10 @@ void Ernie55Engine::run_packed_prefill_chunk(const std::vector<int32_t>& packed_
                 linear_fp16_out_fp16(m.x_norm, a.wqkv_a, m.qkv_a, T, kHcaQLoraRank + kHcaHeadDim, kHiddenSize, cb, st);
                 rmsnorm_strided_fp16_kernel<<<T, 256, 0, st>>>(
                     m.qkv_a, a.q_norm, m.q_a_norm, T, kHcaQLoraRank, kHcaQLoraRank + kHcaHeadDim, kRmsNormEps);
-                fused_kv_norm_rope_store_hca_paged(m.qkv_a + kHcaQLoraRank, a.kv_norm, mw.rope_hca_cs,
-                                                   m.slot_ids, m.positions, hkv.swa_ring, T,
-                                                   kHcaQLoraRank + kHcaHeadDim, kSlotHcaSwaRingSlots, st);
+                // Stage flat prefill KV (ring_mask=-1) so spans > 256 never wrap slot_swa before Grouped-32 reads it!
+                fused_kv_norm_rope_store_hca(m.qkv_a + kHcaQLoraRank, a.kv_norm, mw.rope_hca_cs,
+                                             m.positions, sc.hca_sc.prefill_kv, T,
+                                             kHcaQLoraRank + kHcaHeadDim, -1, st);
                 linear_fp16_out_fp32(m.x_norm, a.comp_wkv_gate, m.comp_buf, T, 2 * kHcaHeadDim, kHiddenSize, cb, st);
                 hca_c128_compress_and_store_paged(m.comp_buf, a.comp_ape, a.comp_norm, mw.rope_hca_cs,
                                                   m.slot_ids, m.positions, hkv, T, sps, nsps, st);
@@ -1315,12 +1318,15 @@ void Ernie55Engine::run_packed_prefill_chunk(const std::vector<int32_t>& packed_
 
         for (int s = 0; s < 2; ++s) {
             int T = Ts[s], off = Offs[s];
-            std::memcpy(sc.h_tokens, packed_tokens.data() + off, T * sizeof(int32_t));
-            std::memcpy(sc.h_pos,    packed_pos.data()    + off, T * sizeof(int32_t));
-            std::memcpy(sc.h_slots,  packed_slots.data()  + off, T * sizeof(int32_t));
-            CHECK_CUDA(cudaMemcpyAsync(sc.mb[s].token_ids, sc.h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-            CHECK_CUDA(cudaMemcpyAsync(sc.mb[s].positions, sc.h_pos,    T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-            CHECK_CUDA(cudaMemcpyAsync(sc.mb[s].slot_ids,  sc.h_slots,  T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            int32_t* ht = sc.h_tokens + static_cast<size_t>(s) * kPrefillMicrobatch;
+            int32_t* hp = sc.h_pos    + static_cast<size_t>(s) * kPrefillMicrobatch;
+            int32_t* hs = sc.h_slots  + static_cast<size_t>(s) * kPrefillMicrobatch;
+            std::memcpy(ht, packed_tokens.data() + off, T * sizeof(int32_t));
+            std::memcpy(hp, packed_pos.data()    + off, T * sizeof(int32_t));
+            std::memcpy(hs, packed_slots.data()  + off, T * sizeof(int32_t));
+            CHECK_CUDA(cudaMemcpyAsync(sc.mb[s].token_ids, ht, T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemcpyAsync(sc.mb[s].positions, hp, T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemcpyAsync(sc.mb[s].slot_ids,  hs, T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
             embed_tokens_expand_hc(rt_, rank, sc.mb[s].token_ids, T, mw.embed_tokens,
                                    sc.mb[s].residual, sc.mb[s].tmp_embed, s);
         }

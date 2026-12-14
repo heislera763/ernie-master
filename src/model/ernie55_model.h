@@ -166,10 +166,10 @@ struct EngineScratch {
     // Full vocab logits buffer (parity/debug logits dump only!)
     float*   full_logits_fp32  = nullptr; // [kVocabSize]
 
-    // Pinned host staging per GPU
-    int32_t*        h_tokens     = nullptr; // [max_T]
-    int32_t*        h_pos        = nullptr; // [max_T]
-    int32_t*        h_slots      = nullptr; // [max_T]
+    // Pinned host staging per GPU (2x max_T so ping-pong microbatches s=0 & s=1 NEVER race on H2D DMA!)
+    int32_t*        h_tokens     = nullptr; // [kNumPingPongSlots * max_T]
+    int32_t*        h_pos        = nullptr; // [kNumPingPongSlots * max_T]
+    int32_t*        h_slots      = nullptr; // [kNumPingPongSlots * max_T]
     int32_t*        h_out_ids    = nullptr; // [kMaxDecodeBatch + 16]
     RowSampleParam* h_row_params = nullptr; // [kMaxDecodeBatch]
 

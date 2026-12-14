@@ -897,6 +897,7 @@ HcaScratch alloc_hca_scratch(GpuArena& arena) {
     sc.bank   = arena.alloc<__half>(sc.bank_cap_bytes / sizeof(__half));
     sc.logits = arena.alloc<float>(sc.logits_cap_bytes / sizeof(float));
     sc.probs  = arena.alloc<__half>(sc.probs_cap_bytes / sizeof(__half));
+    sc.prefill_kv = arena.alloc<__half>(static_cast<size_t>(kPrefillMicrobatch) * kHcaHeadDim); // 1 MB
     return sc;
 }
 
@@ -1558,11 +1559,12 @@ __global__ void hca_decode_splitk_paged_hmma_kernel(
 }
 
 __global__ void hca_build_prefill_bank_paged_kernel(
-    const __half* __restrict__ slot_swa,      // [256, 512]
-    const __half* __restrict__ comp_kv_pool,  // [num_pages, 512]
-    const int32_t* __restrict__ slot_pt,      // [pt_stride]
-    __half* __restrict__ bank,                // [ng, bank_w, 512]
-    int g0_pos, int ng, int bank_w) {
+    const __half* __restrict__ slot_swa,        // [256, 512] (trailing prior-chunk / snapshot KV)
+    const __half* __restrict__ span_prefill_kv, // [span_len, 512] (contiguous current-span KV, never wraps!)
+    const __half* __restrict__ comp_kv_pool,    // [num_pages, 512]
+    const int32_t* __restrict__ slot_pt,        // [pt_stride]
+    __half* __restrict__ bank,                  // [ng, bank_w, 512]
+    int span_pos0, int g0_pos, int ng, int bank_w) {
     const int grp = blockIdx.x;
     const int col = blockIdx.y;
     if (grp >= ng || col >= bank_w) return;
@@ -1573,7 +1575,11 @@ __global__ void hca_build_prefill_bank_paged_kernel(
     if (col < kHcaSwaBankW) {
         int pos_u = (first_pos - (kSwaWindow - 1)) + col;
         if (pos_u >= 0 && pos_u <= last_pos) {
-            src = slot_swa + static_cast<size_t>(pos_u & (kSlotHcaSwaRingSlots - 1)) * 512;
+            if (span_prefill_kv != nullptr && pos_u >= span_pos0) {
+                src = span_prefill_kv + static_cast<size_t>(pos_u - span_pos0) * 512;
+            } else {
+                src = slot_swa + static_cast<size_t>(pos_u & (kSlotHcaSwaRingSlots - 1)) * 512;
+            }
         }
     } else {
         int blk = col - kHcaSwaBankW;
@@ -1593,6 +1599,21 @@ __global__ void hca_build_prefill_bank_paged_kernel(
         uint4 zero = make_uint4(0, 0, 0, 0);
         for (int i = threadIdx.x; i < 64; i += blockDim.x) dst[i] = zero;
     }
+}
+
+__global__ void hca_commit_span_tail_to_swa_ring_kernel(
+    const __half* __restrict__ span_prefill_kv, // [span_len, 512]
+    __half* __restrict__ slot_swa,              // [kSlotHcaSwaRingSlots (256), 512]
+    int span_pos0, int tail_off, int tail_n) {
+    const int b = blockIdx.x; // 0 .. tail_n - 1 (<= 256 -> unique pos & 255, zero race!)
+    if (b >= tail_n) return;
+    const int idx = tail_off + b;
+    const int pos = span_pos0 + idx;
+    const int ridx = pos & (kSlotHcaSwaRingSlots - 1);
+    const uint4* src = reinterpret_cast<const uint4*>(span_prefill_kv + static_cast<size_t>(idx) * 512);
+    uint4* dst = reinterpret_cast<uint4*>(slot_swa + static_cast<size_t>(ridx) * 512);
+    const int c = threadIdx.x; // 0..63 (64 uint4 = 512 FP16 exact!)
+    dst[c] = __ldg(src + c);
 }
 
 struct HcaRingPtrPack {
@@ -1752,7 +1773,7 @@ void hca_attention_forward_paged(const __half* q,
         return;
     }
 
-    // Packed multi-sequence prefill: Grouped-32 cuBLAS per span (>= 32 tok) + split-K tail!
+    // Packed multi-sequence prefill: Grouped-32 cuBLAS per span (>= 32 tok) + SWA tail commit + split-K tail!
     const float alpha = 1.0f, beta = 0.0f;
     for (int si = 0; si < num_spans; ++si) {
         const auto& sp = spans[si];
@@ -1762,12 +1783,25 @@ void hca_attention_forward_paged(const __half* q,
         const int32_t* sl_sp  = d_slot_ids + sp.tok_off;
         const int32_t* pos_sp = d_positions + sp.tok_off;
 
+        __half* slot_swa = kv.swa_ring + static_cast<size_t>(sp.slot_id) * kSlotHcaSwaRingSlots * 512;
+        const __half* span_kv = (sc.prefill_kv != nullptr)
+            ? (sc.prefill_kv + static_cast<size_t>(sp.tok_off) * kHcaHeadDim)
+            : nullptr;
+
+        auto commit_span_tail = [&]() {
+            if (span_kv == nullptr) return;
+            const int tail_n = std::min(kSlotHcaSwaRingSlots, sp.len);
+            const int tail_off = sp.len - tail_n;
+            hca_commit_span_tail_to_swa_ring_kernel<<<tail_n, 64, 0, stream>>>(
+                span_kv, slot_swa, sp.pos0, tail_off, tail_n);
+        };
+
         if (sp.len < kHcaPrefillGroup) {
+            commit_span_tail();
             run_splitk(q_sp, sl_sp, pos_sp, o_sp, sp.len);
             continue;
         }
 
-        const __half* slot_swa = kv.swa_ring + static_cast<size_t>(sp.slot_id) * kSlotHcaSwaRingSlots * 512;
         const int32_t* slot_pt = kv.page_table + static_cast<size_t>(sp.slot_id) * kv.pt_stride;
 
         const int num_groups = sp.len / kHcaPrefillGroup;
@@ -1793,7 +1827,7 @@ void hca_attention_forward_paged(const __half* q,
 
             dim3 grid_bank(ng, bank_w);
             hca_build_prefill_bank_paged_kernel<<<grid_bank, 64, 0, stream>>>(
-                slot_swa, kv.comp_kv, slot_pt, sc.bank, g0_pos, ng, bank_w);
+                slot_swa, span_kv, kv.comp_kv, slot_pt, sc.bank, sp.pos0, g0_pos, ng, bank_w);
 
             const int M_grp = kHcaPrefillGroup * kHcaLocalHeads; // 256
             CHECK_CUBLAS(cublasGemmStridedBatchedEx(
@@ -1822,6 +1856,9 @@ void hca_attention_forward_paged(const __half* q,
                 CUDA_R_16F, kHcaHeadDim, static_cast<long long>(M_grp) * kHcaHeadDim,
                 ng, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
+
+        // Persist trailing <= 256 span tokens into slot_swa BEFORE split-K tail / next chunk / snapshot!
+        commit_span_tail();
 
         const int tail_start = num_groups * kHcaPrefillGroup;
         const int tail_T = sp.len - tail_start;

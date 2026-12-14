@@ -1015,6 +1015,85 @@ int main() {
         std::printf("[PASS] Paged HCA vs Flat Reference (shuffled pages {9,3,12,5} + dummy slot=-1): max_err=%.6f!\n",
                     max_pg_err);
         if (max_pg_err > 1e-3f) std::abort();
+
+        // 7d. Paged HCA Prefill Wrap-Safety Regression (Chunk 1: len=1024 > 256 ring; Chunk 2: len=540 @ pos0=1024 + tail!)
+        {
+            const int N1 = 1024, N2 = 540, Ntot = N1 + N2;
+            const int n_blks = Ntot / 128; // 12 blocks
+            std::vector<__half> hAllKv(static_cast<size_t>(Ntot) * 512);
+            std::vector<__half> hAllQ(static_cast<size_t>(Ntot) * 8 * 512);
+            std::vector<__half> hAllComp(static_cast<size_t>(n_blks) * 512);
+            for (auto& v : hAllKv)   v = __float2half_rn(dist(rng) * 0.4f);
+            for (auto& v : hAllQ)    v = __float2half_rn(dist(rng) * 0.4f);
+            for (auto& v : hAllComp) v = __float2half_rn(dist(rng) * 0.4f);
+
+            // Flat reference (2048-slot ring holds all 1564 tokens simultaneously with zero wrap!)
+            CHECK_CUDA(cudaMemcpy(flat_kv.swa_ring, hAllKv.data(), static_cast<size_t>(Ntot) * 512 * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(flat_kv.comp_kv, hAllComp.data(), static_cast<size_t>(n_blks) * 512 * 2, cudaMemcpyHostToDevice));
+
+            // Paged slot 1 with 12 shuffled physical pages in [0..15]
+            int32_t pt1[16] = {15, 2, 11, 4, 8, 1, 14, 6, 10, 3, 13, 0, 7, 5, 9, 12};
+            std::vector<int32_t> hPt2(4 * 16, 0);
+            for (int b = 0; b < n_blks; ++b) {
+                hPt2[1 * 16 + b] = pt1[b];
+                CHECK_CUDA(cudaMemcpy(paged_kv.comp_kv + static_cast<size_t>(pt1[b]) * 512,
+                                      hAllComp.data() + static_cast<size_t>(b) * 512, 512 * 2, cudaMemcpyHostToDevice));
+            }
+            int32_t* dPt2 = arena.alloc<int32_t>(4 * 16);
+            CHECK_CUDA(cudaMemcpy(dPt2, hPt2.data(), hPt2.size() * 4, cudaMemcpyHostToDevice));
+            HcaPagedKv pkv2 = paged_kv;
+            pkv2.page_table = dPt2;
+            pkv2.pt_stride  = 16;
+            CHECK_CUDA(cudaMemset(pkv2.swa_ring, 0, 4ULL * kSlotHcaSwaRingSlots * 512 * 2));
+
+            __half* dQ1 = arena.alloc<__half>(static_cast<size_t>(N1) * 8 * 512);
+            __half* dOf1 = arena.alloc<__half>(static_cast<size_t>(N1) * 8 * 512);
+            __half* dOp1 = arena.alloc<__half>(static_cast<size_t>(N1) * 8 * 512);
+            int32_t* dPos1 = arena.alloc<int32_t>(N1);
+            int32_t* dSlt1 = arena.alloc<int32_t>(N1);
+
+            auto check_chunk = [&](int pos0, int len) -> float {
+                std::vector<int32_t> hp(len), hs(len, 1);
+                for (int i = 0; i < len; ++i) hp[i] = pos0 + i;
+                CHECK_CUDA(cudaMemcpy(dPos1, hp.data(), len * 4, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dSlt1, hs.data(), len * 4, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dQ1, hAllQ.data() + static_cast<size_t>(pos0) * 8 * 512,
+                                      static_cast<size_t>(len) * 8 * 512 * 2, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(hsc.prefill_kv, hAllKv.data() + static_cast<size_t>(pos0) * 512,
+                                      static_cast<size_t>(len) * 512 * 2, cudaMemcpyHostToDevice));
+                PrefillSeqSpan sp{1, 0, len, pos0};
+                hca_attention_forward(dQ1, flat_kv, dSink, dPos1, len, pos0, dOf1, hsc, cublas, stream);
+                hca_attention_forward_paged(dQ1, pkv2, dSink, dSlt1, dPos1, len, &sp, 1, dOp1, hsc, cublas, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                std::vector<__half> hf(static_cast<size_t>(len) * 8 * 512), hp_out(static_cast<size_t>(len) * 8 * 512);
+                CHECK_CUDA(cudaMemcpy(hf.data(), dOf1, hf.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hp_out.data(), dOp1, hp_out.size() * 2, cudaMemcpyDeviceToHost));
+                float me = 0.0f;
+                for (size_t i = 0; i < hf.size(); ++i) {
+                    me = std::max(me, std::fabs(__half2float(hf[i]) - __half2float(hp_out[i])));
+                }
+                return me;
+            };
+
+            float err_c1 = check_chunk(0, N1);
+            float err_c2 = check_chunk(N1, N2);
+            // Also verify post-prefill slot_swa holds exact trailing 256 tokens [Ntot-256 .. Ntot-1]!
+            std::vector<__half> hRingGot(kSlotHcaSwaRingSlots * 512);
+            CHECK_CUDA(cudaMemcpy(hRingGot.data(), pkv2.swa_ring + 1ULL * kSlotHcaSwaRingSlots * 512,
+                                  hRingGot.size() * 2, cudaMemcpyDeviceToHost));
+            float err_ring = 0.0f;
+            for (int p = Ntot - kSlotHcaSwaRingSlots; p < Ntot; ++p) {
+                int ridx = p & (kSlotHcaSwaRingSlots - 1);
+                for (int d = 0; d < 512; ++d) {
+                    err_ring = std::max(err_ring, std::fabs(
+                        __half2float(hRingGot[static_cast<size_t>(ridx) * 512 + d]) -
+                        __half2float(hAllKv[static_cast<size_t>(p) * 512 + d])));
+                }
+            }
+            std::printf("[PASS] Paged HCA Prefill Wrap-Safety (C1 len=1024: %.6f | C2 len=540+tail: %.6f | post-SWA: %.6f)!\n",
+                        err_c1, err_c2, err_ring);
+            if (err_c1 > 1e-3f || err_c2 > 1e-3f || err_ring > 0.0f) std::abort();
+        }
         arena.destroy();
     }
 

@@ -50,9 +50,10 @@ struct HcaScratch {
     float* part_lse = nullptr; // [32, 16, 8] FP32
 
     // Grouped-32 prefill scratch (up to chunk_groups groups at a time, capped to ~48 MB)
-    __half* bank      = nullptr; // [max_chunk_groups, max_bank_w, 512] FP16
-    float*  logits    = nullptr; // [max_chunk_groups, 32 * 8, max_bank_w] FP32
-    __half* probs     = nullptr; // [max_chunk_groups, 32 * 8, max_bank_w] FP16
+    __half* bank       = nullptr; // [max_chunk_groups, max_bank_w, 512] FP16
+    float*  logits     = nullptr; // [max_chunk_groups, 32 * 8, max_bank_w] FP32
+    __half* probs      = nullptr; // [max_chunk_groups, 32 * 8, max_bank_w] FP16
+    __half* prefill_kv = nullptr; // [kPrefillMicrobatch, 512] FP16 contiguous prefill KV (prevents 256-slot SWA wrap!)
     size_t  bank_cap_bytes   = 0;
     size_t  logits_cap_bytes = 0;
     size_t  probs_cap_bytes  = 0;
